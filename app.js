@@ -378,7 +378,7 @@ async function viewRun(ws, slug, uuid) {
       <dt>Duration</dt><dd>${esc(dur(p.duration_in_seconds)) || '–'}</dd>
       ${p.creator ? `<dt>By</dt><dd>${esc(p.creator.display_name)}</dd>` : ''}
     </dl>
-    ${st.running ? '<button class="btn stop" id="stop">Stop pipeline</button>' : ''}
+    ${st.running && st.cls !== 'paused' ? '<button class="btn stop" id="stop">Stop pipeline</button>' : ''}
   </div>`;
 
   html += `<h2>Steps (${steps.length})</h2>`;
