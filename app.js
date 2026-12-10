@@ -414,6 +414,7 @@ async function viewRepo(ws, slug) {
   }
 
   const runs = page.values || [];
+  runs.forEach(p => buildNumbers.set(p.uuid, p.build_number));
   repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? listStatus(runs[0].state) : { none: true }), at: Date.now(), loading: false });
   // On the repo page, paused pipelines (waiting for a manual step) count as finished, not active.
   const isActive = p => { const st = status(p.state); return st.running && st.cls !== 'paused'; };
@@ -449,6 +450,7 @@ async function viewRepo(ws, slug) {
 
 function runList(ws, slug, runs) {
   return '<ul class="list">' + runs.map(p => {
+    buildNumbers.set(p.uuid, p.build_number);
     const st = listStatus(p.state);
     const who = p.creator && p.creator.display_name ? ' · ' + p.creator.display_name : '';
     return `<li><a href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
@@ -459,14 +461,20 @@ function runList(ws, slug, runs) {
   }).join('') + '</ul>';
 }
 
+// Build numbers of runs seen on the repo page, so the pipeline page has its title right away.
+const buildNumbers = new Map();   // pipeline uuid -> build number
+const runTitle = (uuid, slug) => buildNumbers.has(uuid) ? `#${buildNumbers.get(uuid)} · ${slug}` : slug;
+
 async function viewRun(ws, slug, uuid) {
-  setChrome({ title: slug, back: `#/repo/${enc(ws)}/${enc(slug)}` });
   const seq = renderSeq;
   const key = `run:${uuid}`;
+  // Only set the title when the page is opened, not on its own refreshes (avoids a title jump).
+  if ($view.dataset.key !== key) setChrome({ title: runTitle(uuid, slug), back: `#/repo/${enc(ws)}/${enc(slug)}` });
   if ($view.dataset.key !== key) $view.innerHTML = '<p class="empty">Loading…</p>';
   const base = `${repoPath(ws, slug)}/pipelines/${enc(uuid)}`;
   const [p, steps] = await Promise.all([api(base), apiAll(`${base}/steps/?pagelen=100`, 5).catch(() => [])]);
   if (seq !== renderSeq) return;
+  buildNumbers.set(uuid, p.build_number);
   if (!curRun || curRun.uuid !== uuid) { openSteps.clear(); logCache.clear(); }
   curRun = { ws, slug, uuid, steps, paused: status(p.state).cls === 'paused' };
   await Promise.all(steps.filter(s => openSteps.has(s.uuid)).map(s => loadLog(s, false)));
