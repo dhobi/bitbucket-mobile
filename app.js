@@ -305,6 +305,10 @@ async function viewRun(ws, slug, uuid) {
   const base = `${repoPath(ws, slug)}/pipelines/${enc(uuid)}`;
   const [p, steps] = await Promise.all([api(base), apiAll(`${base}/steps/?pagelen=100`, 5).catch(() => [])]);
   if (seq !== renderSeq) return;
+  if (!curRun || curRun.uuid !== uuid) { openSteps.clear(); logCache.clear(); }
+  curRun = { ws, slug, uuid, steps };
+  await Promise.all(steps.filter(s => openSteps.has(s.uuid)).map(s => loadLog(s, false)));
+  if (seq !== renderSeq) return;
   $view.dataset.key = key;
 
   const st = status(p.state);
@@ -325,14 +329,11 @@ async function viewRun(ws, slug, uuid) {
   </div>`;
 
   html += `<h2>Steps (${steps.length})</h2>`;
-  html += steps.length ? '<ul class="list">' + steps.map(s => {
-    const ss = status(s.state);
-    return `<li><a><span class="dot ${ss.cls}"></span>
-      <div class="grow"><div class="name">${esc(s.name || 'Step')}</div>
-      <div class="sub">${esc(ss.label)}${s.duration_in_seconds ? ' · ' + dur(s.duration_in_seconds) : ''}</div></div></a></li>`;
-  }).join('') + '</ul>' : '<div class="card empty">No steps</div>';
-  html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${p.build_number}" target="_blank" rel="noopener">Open in Bitbucket (logs)</a>`;
-  $view.innerHTML = html;
+  html += steps.length ? '<ul class="list">' + steps.map(stepItem).join('') + '</ul>' : '<div class="card empty">No steps</div>';
+  html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${p.build_number}" target="_blank" rel="noopener">Open in Bitbucket</a>`;
+  const scroll = captureLogScroll();
+    $view.innerHTML = html;
+  restoreLogScroll(scroll);
 
   const $stop = document.getElementById('stop');
   if ($stop) {
@@ -351,6 +352,138 @@ async function viewRun(ws, slug, uuid) {
   }
   if (st.running) schedulePoll(() => guarded(() => viewRun(ws, slug, uuid)));
 }
+
+/* ---------- step logs ---------- */
+
+const LOG_TAIL = 64 * 1024;       // bytes fetched by default (end of the log)
+const openSteps = new Set();      // step uuids with an expanded log
+const logCache = new Map();       // step uuid -> { text, truncated, full, final, none, error }
+let curRun = null;                // { ws, slug, uuid, steps } of the pipeline on screen
+
+function cleanLog(t) {
+  return t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+// Fetch the log of a step. Tries api.bitbucket.org directly; if the browser blocks it
+// (for example CORS on a redirect target), retries via the optional same-origin proxy (server.js).
+async function fetchLog(path, full) {
+  const headers = { Authorization: authHeader(auth) };
+  if (!full) headers.Range = `bytes=-${LOG_TAIL}`;
+  let res;
+  try {
+    res = await fetch(API + path, { headers });
+  } catch {
+    try { res = await fetch('/api/2.0' + path, { headers }); } catch { res = null; }
+    if (!res || !res.headers.get('x-bbm-proxy')) {
+      throw new Error('The browser could not load the log (blocked cross-origin request). Start the app with "node server.js" to load logs through the local proxy.');
+    }
+  }
+  if (res.status === 416) return { text: '', truncated: false };  // empty log
+  if (res.status === 404) return { none: true };
+  if (!res.ok) {
+    const err = new Error(res.status === 403 ? '403 Forbidden: the token needs the pipeline read scope.' : `${res.status} ${res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
+  const buf = await res.arrayBuffer();
+  let text = cleanLog(new TextDecoder().decode(buf));
+  let truncated = false;
+  if (res.status === 206) {
+    const cr = res.headers.get('content-range');              // "bytes 123-456/789", may be hidden by CORS
+    const m = cr && cr.match(/bytes (\d+)-/);
+    truncated = m ? +m[1] > 0 : buf.byteLength >= LOG_TAIL;
+    if (truncated) text = text.slice(text.indexOf('\n') + 1);  // drop the cut first line
+  }
+  return { text, truncated };
+}
+
+async function loadLog(step, full) {
+  const cached = logCache.get(step.uuid);
+  const final = !status(step.state).running;
+  if (cached && cached.final && !cached.error && (cached.full || !full)) return;
+  const path = `${repoPath(curRun.ws, curRun.slug)}/pipelines/${enc(curRun.uuid)}/steps/${enc(step.uuid)}/log`;
+  try {
+    const r = await fetchLog(path, full || (cached && cached.full));
+    logCache.set(step.uuid, { ...r, full: !!(full || (cached && cached.full)), final: final && !r.none });
+  } catch (err) {
+    logCache.set(step.uuid, { error: err.message });
+  }
+}
+
+function logBody(uuid) {
+  const lc = logCache.get(uuid);
+  if (!lc) return '<p class="hint logmsg">Loading log…</p>';
+  if (lc.error) return `<p class="error logmsg">${esc(lc.error)}</p>`;
+  if (lc.none) return '<p class="hint logmsg">No log available yet.</p>';
+  if (!lc.text) return '<p class="hint logmsg">Log is empty.</p>';
+  return (lc.truncated && !lc.full ? `<button class="more" data-full="${esc(uuid)}">Showing the end of the log. Load full log</button>` : '')
+    + `<pre class="log">${esc(lc.text)}</pre>`;
+}
+
+function stepItem(s) {
+  const ss = status(s.state);
+  const open = openSteps.has(s.uuid);
+  return `<li data-step="${esc(s.uuid)}"><a class="step" role="button" tabindex="0" aria-expanded="${open}">
+    <span class="dot ${ss.cls}"></span>
+    <div class="grow"><div class="name">${esc(s.name || 'Step')}</div>
+    <div class="sub">${esc(ss.label)}${s.duration_in_seconds ? ' · ' + dur(s.duration_in_seconds) : ''}</div></div>
+    <span class="chev">${open ? '&#9662;' : '&#8250;'}</span></a>
+    ${open ? `<div class="logbox">${logBody(s.uuid)}</div>` : ''}</li>`;
+}
+
+// Keep each open log's scroll position across re-renders; follow the end if the user was there.
+function captureLogScroll() {
+  const out = {};
+  document.querySelectorAll('li[data-step] pre.log').forEach(pre => {
+    out[pre.closest('li').dataset.step] = { top: pre.scrollTop, bottom: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8 };
+  });
+  return out;
+}
+
+function restoreLogScroll(saved) {
+  document.querySelectorAll('li[data-step] pre.log').forEach(pre => {
+    const st = saved[pre.closest('li').dataset.step];
+    pre.scrollTop = !st || st.bottom ? pre.scrollHeight : st.top;
+  });
+}
+
+function rerenderStep(uuid) {
+  const li = [...document.querySelectorAll('li[data-step]')].find(el => el.dataset.step === uuid);
+  const step = curRun && curRun.steps.find(s => s.uuid === uuid);
+  if (!li || !step) return;
+  const scroll = captureLogScroll();
+  li.outerHTML = stepItem(step);
+  restoreLogScroll(scroll);
+}
+
+async function toggleStep(uuid) {
+  const step = curRun && curRun.steps.find(s => s.uuid === uuid);
+  if (!step) return;
+  if (openSteps.has(uuid)) { openSteps.delete(uuid); rerenderStep(uuid); return; }
+  openSteps.add(uuid);
+  rerenderStep(uuid);
+  const run = curRun;
+  await loadLog(step, false);
+  if (curRun === run) rerenderStep(uuid);
+}
+
+$view.addEventListener('click', async e => {
+  const more = e.target.closest('button.more');
+  if (more) {
+    const step = curRun && curRun.steps.find(s => s.uuid === more.dataset.full);
+    if (!step) return;
+    more.disabled = true; more.textContent = 'Loading full log…';
+    await loadLog(step, true);
+    rerenderStep(step.uuid);
+    return;
+  }
+  const head = e.target.closest('a.step');
+  if (head) toggleStep(head.closest('li').dataset.step);
+});
+$view.addEventListener('keydown', e => {
+  const head = e.target.closest && e.target.closest('a.step');
+  if (head && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(head.closest('li').dataset.step); }
+});
 
 /* ---------- routing ---------- */
 

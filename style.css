@@ -50,3 +50,11 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: v
 .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 .empty { text-align: center; color: var(--muted); padding: 24px 0; }
 .ext { display: block; text-align: center; margin-top: 14px; color: var(--blue); font-size: 14px; }
+.step { cursor: pointer; }
+.logbox { padding: 0 10px 10px; }
+pre.log { margin: 0; max-height: 60vh; overflow: auto; padding: 10px; border-radius: 6px;
+  background: #101214; color: #c7d1db; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; -webkit-overflow-scrolling: touch; }
+.logmsg { margin: 0 4px; }
+.more { display: block; width: 100%; margin-bottom: 8px; padding: 8px; font-size: 13px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--bg); color: var(--blue); cursor: pointer; }
