@@ -1,0 +1,375 @@
+'use strict';
+
+const API = 'https://api.bitbucket.org/2.0';
+const STORE_KEY = 'bbm.auth';
+const POLL_MS = 5000;
+
+const $view = document.getElementById('view');
+const $title = document.getElementById('title');
+const $back = document.getElementById('back');
+const $refresh = document.getElementById('refresh');
+const $logout = document.getElementById('logout');
+
+let auth = loadAuth();
+let pollTimer = null;
+let renderSeq = 0;
+let repoCache = null;
+let repoFilter = '';
+
+/* ---------- auth ---------- */
+
+function loadAuth() {
+  try {
+    return JSON.parse(localStorage.getItem(STORE_KEY)) || JSON.parse(sessionStorage.getItem(STORE_KEY));
+  } catch { return null; }
+}
+
+function saveAuth(a, remember) {
+  (remember ? localStorage : sessionStorage).setItem(STORE_KEY, JSON.stringify(a));
+}
+
+function clearAuth() {
+  localStorage.removeItem(STORE_KEY);
+  sessionStorage.removeItem(STORE_KEY);
+  auth = null;
+  repoCache = null;
+}
+
+function authHeader(a) {
+  // Atlassian API tokens use Basic auth with the account e-mail.
+  // Repository / workspace / project access tokens use Bearer.
+  return a.email
+    ? 'Basic ' + btoa(unescape(encodeURIComponent(a.email + ':' + a.token)))
+    : 'Bearer ' + a.token;
+}
+
+/* ---------- api ---------- */
+
+async function api(path, opts = {}, a = auth) {
+  const url = path.startsWith('http') ? path : API + path;
+  const res = await fetch(url, {
+    method: opts.method || 'GET',
+    headers: { Authorization: authHeader(a), Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    let msg = res.status + ' ' + res.statusText;
+    try {
+      const body = await res.json();
+      if (body && body.error && body.error.message) msg += ': ' + body.error.message;
+    } catch { /* ignore */ }
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  if (res.status === 204) return null;
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+async function apiAll(path, maxPages = 20) {
+  let url = path, out = [];
+  for (let i = 0; url && i < maxPages; i++) {
+    const page = await api(url);
+    out = out.concat(page.values || []);
+    url = page.next;
+  }
+  return out;
+}
+
+const enc = encodeURIComponent;
+const repoPath = (ws, slug) => `/repositories/${enc(ws)}/${enc(slug)}`;
+
+/* ---------- helpers ---------- */
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function ago(iso) {
+  if (!iso) return '';
+  const s = Math.round((Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+
+function dur(sec) {
+  if (sec == null) return '';
+  sec = Math.round(sec);
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m ? `${m}m ${s}s` : `${s}s`;
+}
+
+// Maps a pipeline/step state to { cls, label, running }.
+function status(state) {
+  if (!state) return { cls: '', label: 'Unknown', running: false };
+  const name = state.name;
+  if (name === 'PENDING') return { cls: 'run', label: 'Pending', running: true };
+  if (name === 'IN_PROGRESS' || name === 'RUNNING') {
+    const stage = state.stage && state.stage.name;
+    if (stage === 'PAUSED') return { cls: 'warn', label: 'Paused', running: true };
+    if (stage === 'HALTED') return { cls: 'warn', label: 'Halted', running: true };
+    return { cls: 'run', label: 'Running', running: true };
+  }
+  if (name === 'PAUSED') return { cls: 'warn', label: 'Paused', running: true };
+  if (name === 'HALTED') return { cls: 'warn', label: 'Halted', running: true };
+  if (name === 'COMPLETED') {
+    const r = state.result && state.result.name;
+    if (r === 'SUCCESSFUL') return { cls: 'ok', label: 'Successful', running: false };
+    if (r === 'FAILED') return { cls: 'fail', label: 'Failed', running: false };
+    if (r === 'ERROR') return { cls: 'fail', label: 'Error', running: false };
+    if (r === 'STOPPED') return { cls: '', label: 'Stopped', running: false };
+    if (r === 'NOT_RUN') return { cls: '', label: 'Not run', running: false };
+    return { cls: '', label: r || 'Completed', running: false };
+  }
+  if (name === 'NOT_RUN') return { cls: '', label: 'Not run', running: false };
+  return { cls: '', label: name, running: false };
+}
+
+const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', warn: '&#10074;&#10074;', '': '&#8211;' };
+
+function targetLabel(p) {
+  const t = p.target || {};
+  const ref = t.ref_name || (t.source && `${t.source} → ${t.destination}`) || (t.selector && t.selector.pattern) || '';
+  const sha = t.commit && t.commit.hash ? t.commit.hash.slice(0, 7) : '';
+  return [ref, sha].filter(Boolean).join(' · ');
+}
+
+function setChrome({ title, back, refresh = true }) {
+  $title.textContent = title;
+  $back.hidden = !back;
+  $back.onclick = back ? () => { location.hash = back; } : null;
+  $refresh.hidden = !refresh;
+  $logout.hidden = !auth || !!back;
+  document.title = title + ' · Bitbucket Mobile';
+}
+
+function schedulePoll(fn) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => { if (!document.hidden) fn(); else schedulePoll(fn); }, POLL_MS);
+}
+
+function showError(err) {
+  if (err.status === 401) {
+    $view.innerHTML = `<div class="card"><p class="error">Authentication failed (401). Check your token.</p>
+      <button class="btn" id="relogin">Sign in again</button></div>`;
+    document.getElementById('relogin').onclick = () => { clearAuth(); location.hash = ''; route(); };
+    return;
+  }
+  $view.innerHTML = `<div class="card"><p class="error">${esc(err.message)}</p></div>`;
+}
+
+/* ---------- views ---------- */
+
+function viewLogin(errMsg) {
+  setChrome({ title: 'Bitbucket', refresh: false });
+  $view.innerHTML = `
+    <form class="card" id="login" autocomplete="off">
+      <label for="token">Bitbucket API token</label>
+      <input id="token" type="password" required autocapitalize="off" spellcheck="false">
+      <label for="email">Atlassian account e-mail <span class="hint">(required for personal API tokens, leave empty for access tokens)</span></label>
+      <input id="email" type="email" autocapitalize="off" spellcheck="false" placeholder="you@example.com">
+      <label for="ws">Workspace <span class="hint">(optional, limits the list)</span></label>
+      <input id="ws" type="text" autocapitalize="off" spellcheck="false" placeholder="my-workspace">
+      <label style="display:flex;gap:8px;align-items:center;color:inherit">
+        <input id="remember" type="checkbox" style="width:auto"> Remember on this device
+      </label>
+      ${errMsg ? `<p class="error">${esc(errMsg)}</p>` : ''}
+      <button class="btn" type="submit">Sign in</button>
+      <p class="hint">The token is only stored in this browser and sent directly to api.bitbucket.org.
+      Needed scopes: read repositories, read pipelines, write pipelines (to stop runs).</p>
+    </form>`;
+  document.getElementById('login').onsubmit = async e => {
+    e.preventDefault();
+    const a = {
+      token: document.getElementById('token').value.trim(),
+      email: document.getElementById('email').value.trim(),
+      workspace: document.getElementById('ws').value.trim(),
+    };
+    const btn = e.target.querySelector('button');
+    btn.disabled = true; btn.textContent = 'Checking…';
+    try {
+      await api(a.workspace ? `/repositories/${enc(a.workspace)}?pagelen=1` : '/repositories?role=member&pagelen=1', {}, a);
+      auth = a;
+      saveAuth(a, document.getElementById('remember').checked);
+      route();
+    } catch (err) {
+      viewLogin(err.status === 401 ? 'Invalid token (401). Personal API tokens need the e-mail address.' : err.message);
+    }
+  };
+}
+
+async function viewRepos(force) {
+  setChrome({ title: auth.workspace || 'Repositories' });
+  const seq = renderSeq;
+  if (!repoCache || force) {
+    $view.innerHTML = '<p class="empty">Loading repositories…</p>';
+    const path = auth.workspace
+      ? `/repositories/${enc(auth.workspace)}?pagelen=100&sort=-updated_on`
+      : '/repositories?role=member&pagelen=100&sort=-updated_on';
+    repoCache = await apiAll(path);
+    if (seq !== renderSeq) return;
+  }
+  $view.innerHTML = `
+    <input class="search" id="q" type="search" placeholder="Filter ${repoCache.length} repositories" value="${esc(repoFilter)}">
+    <ul class="list" id="repos"></ul>`;
+  const $list = document.getElementById('repos');
+  const draw = () => {
+    const q = repoFilter.toLowerCase();
+    const items = repoCache.filter(r => !q || r.full_name.toLowerCase().includes(q));
+    $list.innerHTML = items.length ? items.map(r => {
+      const [ws, slug] = r.full_name.split('/');
+      return `<li><a href="#/repo/${enc(ws)}/${enc(slug)}">
+        <div class="grow"><div class="name">${esc(r.name)}</div>
+        <div class="sub">${esc(ws)}${r.mainbranch ? ' · ' + esc(r.mainbranch.name) : ''} · updated ${esc(ago(r.updated_on))}</div></div>
+        <span class="chev">&#8250;</span></a></li>`;
+    }).join('') : '<li class="empty">No repositories</li>';
+  };
+  document.getElementById('q').oninput = e => { repoFilter = e.target.value; draw(); };
+  draw();
+}
+
+async function viewRepo(ws, slug) {
+  setChrome({ title: slug, back: '#/' });
+  const seq = renderSeq;
+  if (!$view.dataset.key || $view.dataset.key !== `repo:${ws}/${slug}`) {
+    $view.innerHTML = '<p class="empty">Loading…</p>';
+  }
+  const base = repoPath(ws, slug);
+  const [repo, page] = await Promise.all([
+    api(base),
+    api(`${base}/pipelines/?sort=-created_on&pagelen=30`).catch(err => ({ error: err })),
+  ]);
+  if (seq !== renderSeq) return;
+  $view.dataset.key = `repo:${ws}/${slug}`;
+
+  const main = repo.mainbranch && repo.mainbranch.name;
+  let html = '';
+
+  if (page.error) {
+    html += `<div class="card"><p class="error">Could not load pipelines: ${esc(page.error.message)}</p>
+      <p class="hint">Pipelines may be disabled for this repository, or the token lacks the pipeline read scope.</p></div>`;
+    $view.innerHTML = html;
+    return;
+  }
+
+  const runs = page.values || [];
+  const running = runs.filter(p => status(p.state).running);
+  const lastMain = runs.find(p => p.target && p.target.ref_name === main && !status(p.state).running)
+    || runs.find(p => p.target && p.target.ref_name === main);
+
+  // Build state of the main branch
+  if (lastMain) {
+    const st = status(lastMain.state);
+    html += `<a class="card hero" style="color:inherit;text-decoration:none" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
+      <div class="big ${st.cls}">${ICON[st.cls]}</div>
+      <div class="grow"><div class="name">${esc(main)}: ${esc(st.label)}</div>
+      <div class="sub">#${lastMain.build_number} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${lastMain.duration_in_seconds ? ' · ' + dur(lastMain.duration_in_seconds) : ''}</div></div>
+      <span class="chev">&#8250;</span></a>`;
+  } else {
+    html += `<div class="card hero"><div class="big">${ICON['']}</div>
+      <div class="grow"><div class="name">${esc(main || 'main')}: no recent build</div>
+      <div class="sub">No pipeline found in the last ${runs.length} runs</div></div></div>`;
+  }
+
+  html += `<h2>Running (${running.length})</h2>`;
+  html += running.length ? runList(ws, slug, running) : '<div class="card empty">No active pipelines</div>';
+
+  const done = runs.filter(p => !status(p.state).running).slice(0, 15);
+  html += `<h2>Recent runs</h2>`;
+  html += done.length ? runList(ws, slug, done) : '<div class="card empty">No pipelines yet</div>';
+  html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines" target="_blank" rel="noopener">Open in Bitbucket</a>`;
+
+  $view.innerHTML = html;
+  if (running.length) schedulePoll(() => guarded(() => viewRepo(ws, slug)));
+}
+
+function runList(ws, slug, runs) {
+  return '<ul class="list">' + runs.map(p => {
+    const st = status(p.state);
+    const who = p.creator && p.creator.display_name ? ' · ' + p.creator.display_name : '';
+    return `<li><a href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
+      <span class="dot ${st.cls}"></span>
+      <div class="grow"><div class="name">#${p.build_number} ${esc(targetLabel(p))}</div>
+      <div class="sub">${esc(st.label)} · ${esc(ago(p.created_on))}${esc(who)}</div></div>
+      <span class="chev">&#8250;</span></a></li>`;
+  }).join('') + '</ul>';
+}
+
+async function viewRun(ws, slug, uuid) {
+  setChrome({ title: slug, back: `#/repo/${enc(ws)}/${enc(slug)}` });
+  const seq = renderSeq;
+  const key = `run:${uuid}`;
+  if ($view.dataset.key !== key) $view.innerHTML = '<p class="empty">Loading…</p>';
+  const base = `${repoPath(ws, slug)}/pipelines/${enc(uuid)}`;
+  const [p, steps] = await Promise.all([api(base), apiAll(`${base}/steps/?pagelen=100`, 5).catch(() => [])]);
+  if (seq !== renderSeq) return;
+  $view.dataset.key = key;
+
+  const st = status(p.state);
+  setChrome({ title: `#${p.build_number} · ${slug}`, back: `#/repo/${enc(ws)}/${enc(slug)}` });
+  const t = p.target || {};
+  let html = `<div class="card">
+    <div class="hero"><div class="big ${st.cls}">${ICON[st.cls]}</div>
+    <div class="grow"><div class="name">Pipeline #${p.build_number}</div>
+    <div class="sub"><span class="badge ${st.cls}">${esc(st.label)}</span></div></div></div>
+    <dl class="kv">
+      <dt>Target</dt><dd>${esc(targetLabel(p)) || '–'}</dd>
+      ${t.selector && t.selector.type ? `<dt>Trigger</dt><dd>${esc(t.selector.type)}${t.selector.pattern ? ': ' + esc(t.selector.pattern) : ''}</dd>` : ''}
+      <dt>Started</dt><dd>${p.created_on ? esc(new Date(p.created_on).toLocaleString()) + ' (' + esc(ago(p.created_on)) + ')' : '–'}</dd>
+      <dt>Duration</dt><dd>${esc(dur(p.duration_in_seconds)) || '–'}</dd>
+      ${p.creator ? `<dt>By</dt><dd>${esc(p.creator.display_name)}</dd>` : ''}
+    </dl>
+    ${st.running ? '<button class="btn stop" id="stop">Stop pipeline</button>' : ''}
+  </div>`;
+
+  html += `<h2>Steps (${steps.length})</h2>`;
+  html += steps.length ? '<ul class="list">' + steps.map(s => {
+    const ss = status(s.state);
+    return `<li><a><span class="dot ${ss.cls}"></span>
+      <div class="grow"><div class="name">${esc(s.name || 'Step')}</div>
+      <div class="sub">${esc(ss.label)}${s.duration_in_seconds ? ' · ' + dur(s.duration_in_seconds) : ''}</div></div></a></li>`;
+  }).join('') + '</ul>' : '<div class="card empty">No steps</div>';
+  html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${p.build_number}" target="_blank" rel="noopener">Open in Bitbucket (logs)</a>`;
+  $view.innerHTML = html;
+
+  const $stop = document.getElementById('stop');
+  if ($stop) {
+    $stop.onclick = async () => {
+      if (!confirm(`Stop pipeline #${p.build_number}?`)) return;
+      $stop.disabled = true; $stop.textContent = 'Stopping…';
+      try {
+        await api(`${base}/stopPipeline`, { method: 'POST' });
+        $stop.textContent = 'Stop requested';
+        setTimeout(() => guarded(() => viewRun(ws, slug, uuid)), 1500);
+      } catch (err) {
+        $stop.disabled = false; $stop.textContent = 'Stop pipeline';
+        alert('Stop failed: ' + err.message + (err.status === 403 ? '\nThe token needs the pipeline write scope.' : ''));
+      }
+    };
+  }
+  if (st.running) schedulePoll(() => guarded(() => viewRun(ws, slug, uuid)));
+}
+
+/* ---------- routing ---------- */
+
+async function guarded(fn) {
+  try { await fn(); } catch (err) { showError(err); }
+}
+
+function route(force = false) {
+  renderSeq++;
+  clearTimeout(pollTimer);
+  if (!auth) return viewLogin();
+  const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+  if (parts[0] === 'repo' && parts.length === 3) return guarded(() => viewRepo(parts[1], parts[2]));
+  if (parts[0] === 'run' && parts.length === 4) return guarded(() => viewRun(parts[1], parts[2], parts[3]));
+  return guarded(() => viewRepos(force));
+}
+
+window.addEventListener('hashchange', () => { $view.dataset.key = ''; route(); });
+$refresh.onclick = () => route(true);
+$logout.onclick = () => { if (confirm('Sign out and forget the token?')) { clearAuth(); location.hash = ''; route(); } };
+document.addEventListener('visibilitychange', () => { if (!document.hidden && auth && location.hash.length > 2) route(); });
+route();
