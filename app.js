@@ -127,7 +127,7 @@ function dur(sec) {
 function status(state) {
   if (!state) return { cls: '', label: 'Unknown', running: false };
   const name = state.name;
-  if (name === 'PENDING') return { cls: 'run', label: 'Pending', running: true };
+  if (name === 'PENDING') return { cls: 'queued', label: 'Queued', running: true };
   if (name === 'IN_PROGRESS' || name === 'RUNNING') {
     const stage = state.stage && state.stage.name;
     if (stage === 'PAUSED') return { cls: 'paused', label: 'Paused', running: true };
@@ -158,7 +158,37 @@ function listStatus(state) {
   return st.cls === 'paused' ? { ...st, cls: 'ok' } : st;
 }
 
-const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', warn: '!', paused: '&#10074;&#10074;', '': '&#8211;' };
+const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', queued: '&#8943;', warn: '!', paused: '&#10074;&#10074;', '': '&#8211;' };
+
+// A step is really executing only when it is IN_PROGRESS and has a start time. Steps waiting
+// for a (busy) runner have not started yet: READY, PENDING, or IN_PROGRESS without started_on.
+function isExecuting(step) {
+  return !!(step && step.state && step.state.name === 'IN_PROGRESS' && step.started_on);
+}
+
+function stepStatus(step) {
+  const state = step.state || {};
+  const stage = state.stage && state.stage.name;
+  if (state.name === 'IN_PROGRESS') {
+    return isExecuting(step) ? { cls: 'run', label: 'Running', running: true } : { cls: 'queued', label: 'Queued', running: true };
+  }
+  if (state.name === 'READY') return { cls: 'queued', label: 'Queued', running: true };
+  if (state.name === 'PENDING') {
+    if (stage === 'PAUSED' || (curRun && curRun.paused)) return { cls: 'paused', label: 'Waiting (manual)', running: false };
+    return { cls: '', label: 'Pending', running: false };
+  }
+  return status(state);
+}
+
+// Refines a "running" pipeline with its steps: running (a step executes) or queued (waiting for a runner).
+function activity(p, steps) {
+  const st = status(p.state);
+  if (st.cls !== 'run' || !steps) return st;
+  const step = steps.find(isExecuting);
+  return step ? { ...st, step: step.name || 'Step' } : { cls: 'queued', label: 'Queued', running: true };
+}
+
+const stepsOf = (ws, slug, uuid) => apiAll(`${repoPath(ws, slug)}/pipelines/${enc(uuid)}/steps/?pagelen=100`, 3);
 
 function targetLabel(p) {
   const t = p.target || {};
@@ -320,7 +350,8 @@ function repoDot(full) {
   const st = repoStates.get(full);
   if (!st || st.loading && !st.cls && !st.none) return '<span class="dot state-loading" aria-hidden="true"></span>';
   if (st.none) return '<span class="dot state-none" title="No pipelines" aria-hidden="true"></span>';
-  return `<span class="dot ${st.cls}" title="${esc(st.label)}" role="img" aria-label="Last pipeline: ${esc(st.label)}"></span>`;
+  const label = st.step ? `${st.label}: ${st.step}` : st.label;
+  return `<span class="dot ${st.cls}" title="${esc(label)}" role="img" aria-label="Last pipeline: ${esc(label)}"></span>`;
 }
 
 function updateRepoDot(full) {
@@ -359,6 +390,7 @@ async function runStateWorker() {
         const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=1`);
         const p = page && page.values && page.values[0];
         st = p ? { ...listStatus(p.state), none: false } : { none: true };
+        if (st.cls === 'run') st = { ...st, ...activity(p, await stepsOf(ws, slug, p.uuid).catch(() => null)) };
       } catch {
         st = { none: true };                                     // pipelines disabled or no access
       }
@@ -415,10 +447,15 @@ async function viewRepo(ws, slug) {
 
   const runs = page.values || [];
   runs.forEach(p => buildNumbers.set(p.uuid, p.build_number));
-  repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? listStatus(runs[0].state) : { none: true }), at: Date.now(), loading: false });
   // On the repo page, paused pipelines (waiting for a manual step) count as finished, not active.
   const isActive = p => { const st = status(p.state); return st.running && st.cls !== 'paused'; };
   const running = runs.filter(isActive);
+  // Which of the running pipelines really execute a step, and which wait for a runner?
+  const acts = new Map();
+  await Promise.all(running.slice(0, 10).filter(p => status(p.state).cls === 'run').map(async p => {
+    acts.set(p.uuid, activity(p, await stepsOf(ws, slug, p.uuid).catch(() => null)));
+  }));
+  if (seq !== renderSeq) return;
   const lastMain = runs.find(p => p.target && p.target.ref_name === main && !isActive(p))
     || runs.find(p => p.target && p.target.ref_name === main);
 
@@ -437,7 +474,8 @@ async function viewRepo(ws, slug) {
   }
 
   html += `<h2>Running (${running.length})</h2>`;
-  html += running.length ? runList(ws, slug, running) : '<div class="card empty">No running pipelines</div>';
+  html += running.length ? runList(ws, slug, running, acts) : '<div class="card empty">No running pipelines</div>';
+  repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? acts.get(runs[0].uuid) || listStatus(runs[0].state) : { none: true }), at: Date.now(), loading: false });
 
   const done = runs.filter(p => !isActive(p)).slice(0, 15);
   html += `<h2>Recent runs</h2>`;
@@ -448,15 +486,15 @@ async function viewRepo(ws, slug) {
   if (running.length) schedulePoll(() => guarded(() => viewRepo(ws, slug)));
 }
 
-function runList(ws, slug, runs) {
+function runList(ws, slug, runs, acts = new Map()) {
   return '<ul class="list">' + runs.map(p => {
     buildNumbers.set(p.uuid, p.build_number);
-    const st = listStatus(p.state);
+    const st = acts.get(p.uuid) || listStatus(p.state);
     const who = p.creator && p.creator.display_name ? ' · ' + p.creator.display_name : '';
     return `<li><a href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
       <span class="dot ${st.cls}"></span>
       <div class="grow"><div class="name">#${p.build_number} ${esc(targetLabel(p))}</div>
-      <div class="sub">${esc(st.label)} · ${esc(ago(p.created_on))}${esc(who)}</div></div>
+      <div class="sub">${esc(st.label)}${st.step ? ': ' + esc(st.step) : ''} · ${esc(ago(p.created_on))}${esc(who)}</div></div>
       <span class="chev">&#8250;</span></a></li>`;
   }).join('') + '</ul>';
 }
@@ -481,7 +519,7 @@ async function viewRun(ws, slug, uuid) {
   if (seq !== renderSeq) return;
   $view.dataset.key = key;
 
-  const st = status(p.state);
+  const st = activity(p, steps);
   setChrome({ title: `#${p.build_number} · ${slug}`, back: `#/repo/${enc(ws)}/${enc(slug)}` });
   const t = p.target || {};
   let html = `<div class="card">
@@ -593,8 +631,7 @@ function logBody(uuid) {
 }
 
 function stepItem(s) {
-  let ss = status(s.state);
-  if (curRun && curRun.paused && s.state && s.state.name === 'PENDING') ss = { cls: 'paused', label: 'Waiting (manual)', running: false };
+  const ss = stepStatus(s);
   const open = openSteps.has(s.uuid);
   return `<li data-step="${esc(s.uuid)}"><a class="step" role="button" tabindex="0" aria-expanded="${open}">
     <span class="dot ${ss.cls}"></span>

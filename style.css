@@ -61,3 +61,7 @@ pre.log { margin: 0; max-height: 60vh; overflow: auto; padding: 10px; border-rad
 .divider { text-align: center; color: var(--muted); font-size: 13px; margin: 4px 0 12px; }
 .dot.state-loading { background: transparent; box-shadow: inset 0 0 0 2px var(--line); }
 .dot.state-none { background: transparent; box-shadow: inset 0 0 0 2px var(--line); opacity: .5; }
+/* Queued: waiting for a runner. Blue ring, no pulse (running = filled, pulsing blue). */
+.dot.queued { background: transparent; box-shadow: inset 0 0 0 2.5px var(--blue); }
+.hero .big.queued { background: transparent; color: var(--blue); box-shadow: inset 0 0 0 3px var(--blue); }
+.badge.queued { background: transparent; color: var(--blue); box-shadow: inset 0 0 0 1.5px var(--blue); }
