@@ -415,8 +415,10 @@ async function viewRepo(ws, slug) {
 
   const runs = page.values || [];
   repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? listStatus(runs[0].state) : { none: true }), at: Date.now(), loading: false });
-  const running = runs.filter(p => status(p.state).running);
-  const lastMain = runs.find(p => p.target && p.target.ref_name === main && !status(p.state).running)
+  // On the repo page, paused pipelines (waiting for a manual step) count as finished, not active.
+  const isActive = p => { const st = status(p.state); return st.running && st.cls !== 'paused'; };
+  const running = runs.filter(isActive);
+  const lastMain = runs.find(p => p.target && p.target.ref_name === main && !isActive(p))
     || runs.find(p => p.target && p.target.ref_name === main);
 
   // Build state of the main branch
@@ -433,10 +435,10 @@ async function viewRepo(ws, slug) {
       <div class="sub">No pipeline found in the last ${runs.length} runs</div></div></div>`;
   }
 
-  html += `<h2>Active (${running.length})</h2>`;
-  html += running.length ? runList(ws, slug, running) : '<div class="card empty">No active pipelines</div>';
+  html += `<h2>Running (${running.length})</h2>`;
+  html += running.length ? runList(ws, slug, running) : '<div class="card empty">No running pipelines</div>';
 
-  const done = runs.filter(p => !status(p.state).running).slice(0, 15);
+  const done = runs.filter(p => !isActive(p)).slice(0, 15);
   html += `<h2>Recent runs</h2>`;
   html += done.length ? runList(ws, slug, done) : '<div class="card empty">No pipelines yet</div>';
   html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines" target="_blank" rel="noopener">Open in Bitbucket</a>`;
