@@ -151,6 +151,13 @@ function status(state) {
   return { cls: '', label: name, running: false };
 }
 
+// Overview colours (repo list and repo page): a paused pipeline waits for a manual step after
+// the previous steps succeeded, so it counts as green there. The pipeline page shows it as paused.
+function listStatus(state) {
+  const st = status(state);
+  return st.cls === 'paused' ? { ...st, cls: 'ok' } : st;
+}
+
 const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', warn: '!', paused: '&#10074;&#10074;', '': '&#8211;' };
 
 function targetLabel(p) {
@@ -351,7 +358,7 @@ async function runStateWorker() {
       try {
         const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=1`);
         const p = page && page.values && page.values[0];
-        st = p ? { ...status(p.state), none: false } : { none: true };
+        st = p ? { ...listStatus(p.state), none: false } : { none: true };
       } catch {
         st = { none: true };                                     // pipelines disabled or no access
       }
@@ -407,14 +414,14 @@ async function viewRepo(ws, slug) {
   }
 
   const runs = page.values || [];
-  repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? status(runs[0].state) : { none: true }), at: Date.now(), loading: false });
+  repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? listStatus(runs[0].state) : { none: true }), at: Date.now(), loading: false });
   const running = runs.filter(p => status(p.state).running);
   const lastMain = runs.find(p => p.target && p.target.ref_name === main && !status(p.state).running)
     || runs.find(p => p.target && p.target.ref_name === main);
 
   // Build state of the main branch
   if (lastMain) {
-    const st = status(lastMain.state);
+    const st = listStatus(lastMain.state);
     html += `<a class="card hero" style="color:inherit;text-decoration:none" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
       <div class="big ${st.cls}">${ICON[st.cls]}</div>
       <div class="grow"><div class="name">${esc(main)}: ${esc(st.label)}</div>
@@ -440,7 +447,7 @@ async function viewRepo(ws, slug) {
 
 function runList(ws, slug, runs) {
   return '<ul class="list">' + runs.map(p => {
-    const st = status(p.state);
+    const st = listStatus(p.state);
     const who = p.creator && p.creator.display_name ? ' · ' + p.creator.display_name : '';
     return `<li><a href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
       <span class="dot ${st.cls}"></span>
