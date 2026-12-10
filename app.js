@@ -206,14 +206,49 @@ function viewLogin(errMsg) {
     const btn = e.target.querySelector('button');
     btn.disabled = true; btn.textContent = 'Checking…';
     try {
-      await api(a.workspace ? `/repositories/${enc(a.workspace)}?pagelen=1` : '/repositories?role=member&pagelen=1', {}, a);
+      await api(a.workspace ? `/repositories/${enc(a.workspace)}?pagelen=1` : '/user/workspaces?pagelen=1', {}, a);
       auth = a;
       saveAuth(a, document.getElementById('remember').checked);
       route();
     } catch (err) {
-      viewLogin(err.status === 401 ? 'Invalid token (401). Personal API tokens need the e-mail address.' : err.message);
+      viewLogin(err.status === 401 ? 'Invalid token (401). Personal API tokens need the e-mail address.'
+        : !a.workspace && (err.status === 403 || err.status === 404)
+          ? `${err.message}\nAccess tokens cannot list workspaces: enter the workspace. Personal API tokens need the scope read:workspace:bitbucket.`
+          : err.message);
     }
   };
+}
+
+// Bitbucket removed the cross-workspace endpoint GET /2.0/repositories, so list the user's
+// workspaces first and then the repositories of each workspace.
+async function loadRepos(seq) {
+  const byUpdated = (a, b) => (b.updated_on || '').localeCompare(a.updated_on || '');
+  if (auth.workspace) {
+    return { repos: await apiAll(`/repositories/${enc(auth.workspace)}?pagelen=100&sort=-updated_on`), failed: [] };
+  }
+  let workspaces;
+  try {
+    workspaces = (await apiAll('/user/workspaces?pagelen=100')).map(w => w.workspace && w.workspace.slug).filter(Boolean);
+  } catch (err) {
+    if (err.status === 403) err.message += '\nThe login needs permission to read your workspaces (Account: Read / read:workspace:bitbucket).';
+    throw err;
+  }
+  const repos = [], failed = [];
+  let done = 0;
+  const queue = [...workspaces];
+  const worker = async () => {
+    while (queue.length) {
+      const ws = queue.shift();
+      try { repos.push(...await apiAll(`/repositories/${enc(ws)}?pagelen=100&sort=-updated_on`, 10)); }
+      catch { failed.push(ws); }
+      done++;
+      if (seq === renderSeq && done < workspaces.length) {
+        $view.innerHTML = `<p class="empty">Loading repositories… (${done}/${workspaces.length} workspaces)</p>`;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, workspaces.length) }, worker));
+  return { repos: repos.sort(byUpdated), failed };
 }
 
 async function viewRepos(force) {
@@ -221,13 +256,13 @@ async function viewRepos(force) {
   const seq = renderSeq;
   if (!repoCache || force) {
     $view.innerHTML = '<p class="empty">Loading repositories…</p>';
-    const path = auth.workspace
-      ? `/repositories/${enc(auth.workspace)}?pagelen=100&sort=-updated_on`
-      : '/repositories?role=member&pagelen=100&sort=-updated_on';
-    repoCache = await apiAll(path);
+    const result = await loadRepos(seq);
     if (seq !== renderSeq) return;
+    repoCache = result.repos;
+    repoCache.failed = result.failed;
   }
   $view.innerHTML = `
+    ${repoCache.failed && repoCache.failed.length ? `<div class="card"><p class="error">Could not load ${repoCache.failed.length} workspace(s): ${esc(repoCache.failed.join(', '))}</p></div>` : ''}
     <input class="search" id="q" type="search" placeholder="Filter ${repoCache.length} repositories" value="${esc(repoFilter)}">
     <ul class="list" id="repos"></ul>`;
   const $list = document.getElementById('repos');

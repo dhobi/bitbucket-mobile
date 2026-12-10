@@ -11,7 +11,7 @@ Plain HTML/CSS/JS with no build step and no dependencies. It runs in two ways:
 | **Static only** | Any static host (GitHub Pages, `npx serve .`) | API token only |
 
 ## Features
-- **Repositories:** all repositories of your account (or of one workspace), most recently updated first, with a filter
+- **Repositories:** the repositories of all your workspaces (or of one workspace), most recently updated first, with a filter
 - **Repository view:** build state of the main branch (green/red), running pipelines, recent runs
 - **Pipeline view:** status, branch, commit, duration, steps, and a **Stop pipeline** button.
   The view refreshes every 5 seconds while the pipeline runs.
@@ -40,7 +40,8 @@ Works in both modes.
 - **Repository, project or workspace access token:** enter only the token (Bearer auth).
   For a workspace token, also enter the workspace.
 
-Required scopes: `read:repository:bitbucket`, `read:pipeline:bitbucket`, and `write:pipeline:bitbucket` (to stop runs).
+Required scopes: `read:workspace:bitbucket` (to list your workspaces), `read:repository:bitbucket`, `read:pipeline:bitbucket`,
+and `write:pipeline:bitbucket` (to stop runs). Access tokens cannot list workspaces: enter the workspace for them.
 
 The token stays in the browser: in sessionStorage, or in localStorage if "Remember on this device" is checked.
 When the server is used, it forwards the token to Bitbucket and stores nothing.
@@ -50,7 +51,7 @@ Needs the server. The app then shows the repositories of the signed-in Bitbucket
 
 1. In Bitbucket, open **Workspace settings → OAuth consumers → Add consumer**.
    - **Callback URL:** `<PUBLIC_URL>/auth/callback`, for example `http://192.168.1.20:8080/auth/callback`
-   - **Permissions:** Account *Read*, Repositories *Read*, Pipelines *Read* and *Write* (Write is needed to stop runs)
+   - **Permissions:** Account *Read* (lists your workspaces), Repositories *Read*, Pipelines *Read* and *Write* (Write is needed to stop runs)
 2. Start the server with the consumer's key and secret:
 
    ```sh
