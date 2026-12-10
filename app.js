@@ -532,7 +532,8 @@ let serverConfig = { oauth: false };
 (async () => {
   const params = new URLSearchParams(location.search);
   const authError = params.get('auth_error');
-  if (authError) history.replaceState(null, '', location.pathname + location.hash);
+  const authOk = params.get('auth') === 'ok';
+  if (authError || authOk) history.replaceState(null, '', location.pathname + location.hash);
   try {
     const res = await fetch('/auth/config', { headers: { Accept: 'application/json' } });
     if (res.ok && (res.headers.get('content-type') || '').includes('json')) serverConfig = await res.json();
@@ -540,5 +541,6 @@ let serverConfig = { oauth: false };
   if (!auth && serverConfig.user) auth = { mode: 'oauth', user: serverConfig.user };
   if (auth && auth.mode === 'oauth' && !serverConfig.user) auth = null;
   if (authError && !auth) return viewLogin('Bitbucket login failed: ' + authError);
+  if (authOk && !auth) return viewLogin('Bitbucket accepted the login, but the browser did not keep the session cookie. Check that cookies are allowed for this site, and look at the server log for details.');
   route();
 })();

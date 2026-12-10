@@ -76,16 +76,36 @@ function cookie(name, value, maxAgeSec) {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${SECURE ? '; Secure' : ''}`;
 }
 
-// Session: { a: access token, r: refresh token, e: access expiry (ms), u: user, c: created (ms) }
+// Session: { a: access token, r: refresh token (optional), e: access expiry (ms), u: user, c: created (ms) }
+// OAuth tokens can be long (JWTs), so the sealed session is split over several cookies
+// (bbm_sid0, bbm_sid1, ...) to stay below the browser limit of ~4 KB per cookie.
+const CHUNK = 3500;
+const MAX_CHUNKS = 8;
+
 function getSession(req) {
-  const raw = parseCookies(req).bbm_sid;
+  const c = parseCookies(req);
+  let raw = '';
+  for (let i = 0; i < MAX_CHUNKS && c['bbm_sid' + i]; i++) raw += c['bbm_sid' + i];
   const s = raw && unseal(raw);
-  return s && s.r && s.c + SESSION_DAYS * 864e5 > Date.now() ? s : null;
+  if (!s || !s.a || s.c + SESSION_DAYS * 864e5 <= Date.now()) return null;
+  if (!s.r && s.e <= Date.now()) return null;            // no refresh token and access expired
+  return s;
 }
 
-function sessionCookie(s) {
-  const left = Math.floor((s.c + SESSION_DAYS * 864e5 - Date.now()) / 1000);
-  return cookie('bbm_sid', seal(s), Math.max(left, 0));
+function sessionCookies(s) {
+  const left = Math.max(Math.floor((s.c + SESSION_DAYS * 864e5 - Date.now()) / 1000), 0);
+  const sealed = seal(s);
+  const parts = sealed.match(new RegExp(`.{1,${CHUNK}}`, 'g'));
+  if (parts.length > MAX_CHUNKS) console.error(`Session too large (${sealed.length} bytes), sign-in will not persist.`);
+  const out = [];
+  for (let i = 0; i < MAX_CHUNKS; i++) out.push(cookie('bbm_sid' + i, parts[i] || '', parts[i] ? left : 0));
+  return out;
+}
+
+function clearSessionCookies() {
+  const out = [cookie('bbm_sid', '', 0)];               // cookie name used by older versions
+  for (let i = 0; i < MAX_CHUNKS; i++) out.push(cookie('bbm_sid' + i, '', 0));
+  return out;
 }
 
 /* ---------- OAuth ---------- */
@@ -120,6 +140,12 @@ const refreshing = new Map(); // refresh token -> Promise<token response>
 // Makes sure s.a is valid (refreshing shortly before expiry). Returns true if the session changed.
 async function ensureAccess(s, force = false) {
   if (!force && s.e - Date.now() > 60e3) return false;
+  if (!s.r) {                                              // no refresh token: sign in again when it expires
+    if (s.e > Date.now() && !force) return false;
+    const err = new Error('Access token expired and no refresh token available');
+    err.tokenError = true;
+    throw err;
+  }
   let p = refreshing.get(s.r);
   if (!p) {
     p = tokenRequest({ grant_type: 'refresh_token', refresh_token: s.r });
@@ -163,17 +189,27 @@ async function handleAuth(req, res, url) {
     // The state must match the one this browser started with (protects against login CSRF).
     const st = unseal(parseCookies(req).bbm_state || '');
     const state = url.searchParams.get('state');
-    if (!st || !state || st.s !== state || st.x < Date.now()) return fail('Login expired or invalid, please try again.');
+    if (!st || !state || st.s !== state || st.x < Date.now()) {
+      console.log(`OAuth callback: state check failed (state cookie ${st ? 'present' : 'missing'}, state param ${state ? 'present' : 'missing'})`);
+      return fail('Login expired or invalid, please try again.');
+    }
     const code = url.searchParams.get('code');
     if (!code) return fail('No authorization code received.');
     try {
       const s = { c: Date.now(), u: null };
-      applyTokens(s, await tokenRequest({ grant_type: 'authorization_code', code }));
+      const t = await tokenRequest({ grant_type: 'authorization_code', code });
+      applyTokens(s, t);
+      // Diagnostics without secrets: which fields came back and how large they are.
+      console.log('OAuth login: token response fields:', Object.keys(t).join(', '),
+        `| access token ${String(t.access_token || '').length} chars | refresh token ${t.refresh_token ? String(t.refresh_token).length + ' chars' : 'missing'}`,
+        `| expires_in ${t.expires_in} | scopes ${t.scopes || t.scope || '-'}`);
       try {
         const u = await fetch(`${BB_API}/2.0/user`, { headers: { Authorization: 'Bearer ' + s.a } });
         if (u.ok) { const j = await u.json(); s.u = { display_name: j.display_name }; }
       } catch { /* display name is optional */ }
-      return send(res, 302, '', { location: '/', 'set-cookie': [sessionCookie(s), cookie('bbm_state', '', 0)] });
+      const cookies = sessionCookies(s);
+      console.log(`OAuth login: session stored in ${cookies.filter(c => !c.includes('Max-Age=0')).length} cookie(s), user ${s.u ? 'loaded' : 'not loaded'}`);
+      return send(res, 302, '', { location: '/?auth=ok', 'set-cookie': [...cookies, cookie('bbm_state', '', 0)] });
     } catch (err) {
       console.error('OAuth callback:', err.message);
       return fail('Could not complete the Bitbucket login.');
@@ -181,7 +217,7 @@ async function handleAuth(req, res, url) {
   }
 
   if (url.pathname === '/auth/logout' && req.method === 'POST') {
-    return json(res, 200, { ok: true }, { 'set-cookie': cookie('bbm_sid', '', 0) });
+    return json(res, 200, { ok: true }, { 'set-cookie': clearSessionCookies() });
   }
   return send(res, 404, 'Not found');
 }
@@ -217,12 +253,12 @@ async function handleProxy(req, res, url) {
     }
     const out = { 'x-bbm-proxy': '1' };
     for (const h of ['content-type', 'content-range']) if (up.headers.get(h)) out[h] = up.headers.get(h);
-    if (changed) out['set-cookie'] = sessionCookie(s);
+    if (changed) out['set-cookie'] = sessionCookies(s);
     return send(res, up.status, Buffer.from(await up.arrayBuffer()), out);
   } catch (err) {
     if (s && err.tokenError) {                              // refresh token revoked: sign in again
       return json(res, 401, { error: { message: 'Session expired, please sign in again.' } },
-        { 'x-bbm-proxy': '1', 'set-cookie': cookie('bbm_sid', '', 0) });
+        { 'x-bbm-proxy': '1', 'set-cookie': clearSessionCookies() });
     }
     return send(res, 502, 'Upstream error: ' + err.message, { 'content-type': 'text/plain', 'x-bbm-proxy': '1' });
   }
