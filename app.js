@@ -29,6 +29,7 @@ function saveAuth(a, remember) {
 }
 
 function clearAuth() {
+  if (auth && auth.mode === 'oauth') fetch('/auth/logout', { method: 'POST' }).catch(() => {});
   localStorage.removeItem(STORE_KEY);
   sessionStorage.removeItem(STORE_KEY);
   auth = null;
@@ -45,12 +46,21 @@ function authHeader(a) {
 
 /* ---------- api ---------- */
 
+// "Sign in with Bitbucket": the server holds the OAuth token, the browser only has a session cookie.
+// All API calls then go through the server's /api/2.0 proxy.
+const PROXY = '/api/2.0';
+
+function requestFor(path, a, extraHeaders = {}) {
+  if (a.mode === 'oauth') {
+    const rel = path.startsWith('http') ? path.replace(/^https:\/\/api\.bitbucket\.org\/2\.0/, '') : path;
+    return { url: PROXY + rel, headers: { 'X-BBM': '1', ...extraHeaders } };
+  }
+  return { url: path.startsWith('http') ? path : API + path, headers: { Authorization: authHeader(a), ...extraHeaders } };
+}
+
 async function api(path, opts = {}, a = auth) {
-  const url = path.startsWith('http') ? path : API + path;
-  const res = await fetch(url, {
-    method: opts.method || 'GET',
-    headers: { Authorization: authHeader(a), Accept: 'application/json' },
-  });
+  const rq = requestFor(path, a, { Accept: 'application/json' });
+  const res = await fetch(rq.url, { method: opts.method || 'GET', headers: rq.headers });
   if (!res.ok) {
     let msg = res.status + ' ' + res.statusText;
     try {
@@ -152,7 +162,8 @@ function schedulePoll(fn) {
 
 function showError(err) {
   if (err.status === 401) {
-    $view.innerHTML = `<div class="card"><p class="error">Authentication failed (401). Check your token.</p>
+    $view.innerHTML = `<div class="card"><p class="error">${auth && auth.mode === 'oauth'
+      ? 'Your Bitbucket session has expired (401).' : 'Authentication failed (401). Check your token.'}</p>
       <button class="btn" id="relogin">Sign in again</button></div>`;
     document.getElementById('relogin').onclick = () => { clearAuth(); location.hash = ''; route(); };
     return;
@@ -165,6 +176,11 @@ function showError(err) {
 function viewLogin(errMsg) {
   setChrome({ title: 'Bitbucket', refresh: false });
   $view.innerHTML = `
+    ${serverConfig.oauth ? `<div class="card">
+      <a class="btn" href="/auth/login" style="text-align:center;text-decoration:none;margin-top:0">Sign in with Bitbucket</a>
+      <p class="hint">Shows the repositories of your Bitbucket account. The login is handled by this app's server; the token never reaches the browser.</p>
+    </div>
+    <p class="divider">or use a token</p>` : ''}
     <form class="card" id="login" autocomplete="off">
       <label for="token">Bitbucket API token</label>
       <input id="token" type="password" required autocapitalize="off" spellcheck="false">
@@ -201,7 +217,7 @@ function viewLogin(errMsg) {
 }
 
 async function viewRepos(force) {
-  setChrome({ title: auth.workspace || 'Repositories' });
+  setChrome({ title: auth.workspace || (auth.user && auth.user.display_name) || 'Repositories' });
   const seq = renderSeq;
   if (!repoCache || force) {
     $view.innerHTML = '<p class="empty">Loading repositories…</p>';
@@ -367,12 +383,14 @@ function cleanLog(t) {
 // Fetch the log of a step. Tries api.bitbucket.org directly; if the browser blocks it
 // (for example CORS on a redirect target), retries via the optional same-origin proxy (server.js).
 async function fetchLog(path, full) {
-  const headers = { Authorization: authHeader(auth) };
-  if (!full) headers.Range = `bytes=-${LOG_TAIL}`;
+  const rq = requestFor(path, auth, full ? {} : { Range: `bytes=-${LOG_TAIL}` });
+  const headers = rq.headers;
   let res;
   try {
-    res = await fetch(API + path, { headers });
-  } catch {
+    res = await fetch(rq.url, { headers });
+    if (auth.mode === 'oauth' && res.status === 401) { const err = new Error('Session expired (401).'); err.status = 401; throw err; }
+  } catch (e) {
+    if (e.status) throw e;
     try { res = await fetch('/api/2.0' + path, { headers }); } catch { res = null; }
     if (!res || !res.headers.get('x-bbm-proxy')) {
       throw new Error('The browser could not load the log (blocked cross-origin request). Start the app with "node server.js" to load logs through the local proxy.');
@@ -503,6 +521,24 @@ function route(force = false) {
 
 window.addEventListener('hashchange', () => { $view.dataset.key = ''; route(); });
 $refresh.onclick = () => route(true);
-$logout.onclick = () => { if (confirm('Sign out and forget the token?')) { clearAuth(); location.hash = ''; route(); } };
+$logout.onclick = () => {
+  if (confirm(auth && auth.mode === 'oauth' ? 'Sign out of Bitbucket?' : 'Sign out and forget the token?')) { clearAuth(); location.hash = ''; route(); }
+};
 document.addEventListener('visibilitychange', () => { if (!document.hidden && auth && location.hash.length > 2) route(); });
-route();
+
+// Startup: ask the server (if there is one) whether Bitbucket login is available and whether
+// this browser already has a session. On a plain static host this request fails and token login stays.
+let serverConfig = { oauth: false };
+(async () => {
+  const params = new URLSearchParams(location.search);
+  const authError = params.get('auth_error');
+  if (authError) history.replaceState(null, '', location.pathname + location.hash);
+  try {
+    const res = await fetch('/auth/config', { headers: { Accept: 'application/json' } });
+    if (res.ok && (res.headers.get('content-type') || '').includes('json')) serverConfig = await res.json();
+  } catch { /* static hosting: no server */ }
+  if (!auth && serverConfig.user) auth = { mode: 'oauth', user: serverConfig.user };
+  if (auth && auth.mode === 'oauth' && !serverConfig.user) auth = null;
+  if (authError && !auth) return viewLogin('Bitbucket login failed: ' + authError);
+  route();
+})();
