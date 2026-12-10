@@ -118,11 +118,11 @@ function status(state) {
   if (name === 'PENDING') return { cls: 'run', label: 'Pending', running: true };
   if (name === 'IN_PROGRESS' || name === 'RUNNING') {
     const stage = state.stage && state.stage.name;
-    if (stage === 'PAUSED') return { cls: 'warn', label: 'Paused', running: true };
+    if (stage === 'PAUSED') return { cls: 'paused', label: 'Paused', running: true };
     if (stage === 'HALTED') return { cls: 'warn', label: 'Halted', running: true };
     return { cls: 'run', label: 'Running', running: true };
   }
-  if (name === 'PAUSED') return { cls: 'warn', label: 'Paused', running: true };
+  if (name === 'PAUSED') return { cls: 'paused', label: 'Paused', running: true };
   if (name === 'HALTED') return { cls: 'warn', label: 'Halted', running: true };
   if (name === 'COMPLETED') {
     const r = state.result && state.result.name;
@@ -131,13 +131,15 @@ function status(state) {
     if (r === 'ERROR') return { cls: 'fail', label: 'Error', running: false };
     if (r === 'STOPPED') return { cls: '', label: 'Stopped', running: false };
     if (r === 'NOT_RUN') return { cls: '', label: 'Not run', running: false };
+    if (r === 'EXPIRED') return { cls: '', label: 'Expired', running: false };
+    if (r === 'PAUSED') return { cls: 'paused', label: 'Paused', running: false };
     return { cls: '', label: r || 'Completed', running: false };
   }
   if (name === 'NOT_RUN') return { cls: '', label: 'Not run', running: false };
   return { cls: '', label: name, running: false };
 }
 
-const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', warn: '&#10074;&#10074;', '': '&#8211;' };
+const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', warn: '!', paused: '&#10074;&#10074;', '': '&#8211;' };
 
 function targetLabel(p) {
   const t = p.target || {};
@@ -324,7 +326,7 @@ async function viewRepo(ws, slug) {
       <div class="sub">No pipeline found in the last ${runs.length} runs</div></div></div>`;
   }
 
-  html += `<h2>Running (${running.length})</h2>`;
+  html += `<h2>Active (${running.length})</h2>`;
   html += running.length ? runList(ws, slug, running) : '<div class="card empty">No active pipelines</div>';
 
   const done = runs.filter(p => !status(p.state).running).slice(0, 15);
@@ -357,7 +359,7 @@ async function viewRun(ws, slug, uuid) {
   const [p, steps] = await Promise.all([api(base), apiAll(`${base}/steps/?pagelen=100`, 5).catch(() => [])]);
   if (seq !== renderSeq) return;
   if (!curRun || curRun.uuid !== uuid) { openSteps.clear(); logCache.clear(); }
-  curRun = { ws, slug, uuid, steps };
+  curRun = { ws, slug, uuid, steps, paused: status(p.state).cls === 'paused' };
   await Promise.all(steps.filter(s => openSteps.has(s.uuid)).map(s => loadLog(s, false)));
   if (seq !== renderSeq) return;
   $view.dataset.key = key;
@@ -474,7 +476,8 @@ function logBody(uuid) {
 }
 
 function stepItem(s) {
-  const ss = status(s.state);
+  let ss = status(s.state);
+  if (curRun && curRun.paused && s.state && s.state.name === 'PENDING') ss = { cls: 'paused', label: 'Waiting (manual)', running: false };
   const open = openSteps.has(s.uuid);
   return `<li data-step="${esc(s.uuid)}"><a class="step" role="button" tabindex="0" aria-expanded="${open}">
     <span class="dot ${ss.cls}"></span>
