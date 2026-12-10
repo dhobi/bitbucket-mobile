@@ -273,14 +273,101 @@ async function viewRepos(force) {
     const items = repoCache.filter(r => !q || r.full_name.toLowerCase().includes(q));
     $list.innerHTML = items.length ? items.map(r => {
       const [ws, slug] = r.full_name.split('/');
-      return `<li><a href="#/repo/${enc(ws)}/${enc(slug)}">
+      return `<li data-repo="${esc(r.full_name)}"><a href="#/repo/${enc(ws)}/${enc(slug)}">
+        ${repoDot(r.full_name)}
         <div class="grow"><div class="name">${esc(r.name)}</div>
         <div class="sub">${esc(ws)}${r.mainbranch ? ' · ' + esc(r.mainbranch.name) : ''} · updated ${esc(ago(r.updated_on))}</div></div>
         <span class="chev">&#8250;</span></a></li>`;
     }).join('') : '<li class="empty">No repositories</li>';
+    observeRepoStates($list);
   };
   document.getElementById('q').oninput = e => { repoFilter = e.target.value; draw(); };
   draw();
+  const tick = () => { refreshVisibleRepoStates(); schedulePoll(tick); };
+  schedulePoll(tick);
+}
+
+/* ---------- pipeline state per repository (repo list) ---------- */
+
+// Latest pipeline run of each repository, loaded only for rows on screen, at most 4 requests at a time.
+const repoStates = new Map();   // full_name -> { cls, label, none, at, loading }
+const visibleRepos = new Set();
+const stateQueue = [];
+let stateWorkers = 0;
+let repoObserver = null;
+const STATE_TTL = 60e3, STATE_TTL_RUNNING = 10e3;
+
+function repoDot(full) {
+  const st = repoStates.get(full);
+  if (!st || st.loading && !st.cls && !st.none) return '<span class="dot state-loading" aria-hidden="true"></span>';
+  if (st.none) return '<span class="dot state-none" title="No pipelines" aria-hidden="true"></span>';
+  return `<span class="dot ${st.cls}" title="${esc(st.label)}" role="img" aria-label="Last pipeline: ${esc(st.label)}"></span>`;
+}
+
+function updateRepoDot(full) {
+  const li = [...document.querySelectorAll('li[data-repo]')].find(el => el.dataset.repo === full);
+  const dot = li && li.querySelector('.dot');
+  if (dot) dot.outerHTML = repoDot(full);
+}
+
+function isStale(full) {
+  const st = repoStates.get(full);
+  if (!st) return true;
+  if (st.loading) return false;
+  return Date.now() - st.at > (st.running ? STATE_TTL_RUNNING : STATE_TTL);
+}
+
+function queueRepoState(full) {
+  if (!isStale(full)) return;
+  const st = repoStates.get(full) || {};
+  repoStates.set(full, { ...st, loading: true });
+  stateQueue.push(full);
+  while (stateWorkers < 4 && stateQueue.length) runStateWorker();
+}
+
+async function runStateWorker() {
+  stateWorkers++;
+  try {
+    while (stateQueue.length) {
+      const full = stateQueue.shift();
+      if (!visibleRepos.has(full) && !(repoStates.get(full) || {}).cls) {   // scrolled away before loading: skip
+        repoStates.delete(full);
+        continue;
+      }
+      const [ws, slug] = full.split('/');
+      let st;
+      try {
+        const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=1`);
+        const p = page && page.values && page.values[0];
+        st = p ? { ...status(p.state), none: false } : { none: true };
+      } catch {
+        st = { none: true };                                     // pipelines disabled or no access
+      }
+      repoStates.set(full, { ...st, at: Date.now(), loading: false });
+      updateRepoDot(full);
+    }
+  } finally {
+    stateWorkers--;
+  }
+}
+
+function observeRepoStates($list) {
+  if (repoObserver) repoObserver.disconnect();
+  visibleRepos.clear();
+  stateQueue.length = 0;
+  for (const [k, v] of repoStates) if (v.loading) repoStates.delete(k);   // dropped from the queue
+  repoObserver = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      const full = e.target.dataset.repo;
+      if (e.isIntersecting) { visibleRepos.add(full); queueRepoState(full); }
+      else visibleRepos.delete(full);
+    }
+  }, { rootMargin: '200px 0px' });
+  $list.querySelectorAll('li[data-repo]').forEach(li => repoObserver.observe(li));
+}
+
+function refreshVisibleRepoStates() {
+  for (const full of visibleRepos) queueRepoState(full);
 }
 
 async function viewRepo(ws, slug) {
@@ -308,6 +395,7 @@ async function viewRepo(ws, slug) {
   }
 
   const runs = page.values || [];
+  repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? status(runs[0].state) : { none: true }), at: Date.now(), loading: false });
   const running = runs.filter(p => status(p.state).running);
   const lastMain = runs.find(p => p.target && p.target.ref_name === main && !status(p.state).running)
     || runs.find(p => p.target && p.target.ref_name === main);
