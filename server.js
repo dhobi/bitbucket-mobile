@@ -5,14 +5,17 @@
 //   node server.js
 //
 // Environment:
-//   PORT, HOST                 listen address (default 0.0.0.0:8080)
+//   PORT, HOST                 listen address (default 0.0.0.0:8080; Render sets PORT)
 //   BITBUCKET_CLIENT_ID        OAuth consumer key     } both set = Bitbucket login enabled
 //   BITBUCKET_CLIENT_SECRET    OAuth consumer secret  }
+//   SESSION_SECRET             key for the encrypted session cookie. Without it a random key is used
+//                              and everyone is signed out whenever the server restarts.
 //   PUBLIC_URL                 URL the browser uses to reach this server, e.g. https://bbm.example.com
-//                              (the OAuth callback is PUBLIC_URL + /auth/callback)
+//                              (the OAuth callback is PUBLIC_URL + /auth/callback). On Render this
+//                              defaults to RENDER_EXTERNAL_URL.
 //
-// OAuth tokens never reach the browser: they stay in server memory, and the browser only gets
-// an HttpOnly session cookie. Sessions are lost on restart (users sign in again).
+// Sessions are stateless: the OAuth tokens are encrypted (AES-256-GCM) into an HttpOnly cookie,
+// so they survive restarts and are never readable by page scripts.
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -23,26 +26,42 @@ const PORT = +process.env.PORT || 8080;
 const HOST = process.env.HOST || '0.0.0.0';
 const CLIENT_ID = process.env.BITBUCKET_CLIENT_ID || '';
 const CLIENT_SECRET = process.env.BITBUCKET_CLIENT_SECRET || '';
-const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const BB_WEB = (process.env.BITBUCKET_URL || 'https://bitbucket.org').replace(/\/+$/, '');      // overridable for tests
 const BB_API = (process.env.BITBUCKET_API || 'https://api.bitbucket.org').replace(/\/+$/, '');
 const OAUTH = !!(CLIENT_ID && CLIENT_SECRET);
 const SECURE = PUBLIC_URL.startsWith('https://');
 const SESSION_DAYS = 30;
+const KEY = process.env.SESSION_SECRET
+  ? crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest()
+  : crypto.randomBytes(32);
 
 const FILES = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  ...(SECURE ? { 'strict-transport-security': 'max-age=31536000' } : {}),
+};
 
-/* ---------- sessions (in memory) ---------- */
+/* ---------- encrypted cookies ---------- */
 
-const sessions = new Map();      // sid -> { access, refresh, expiresAt, user, created, refreshing }
-const pendingStates = new Map(); // state -> expiry (ms)
+function seal(obj) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', KEY, iv);
+  const ct = Buffer.concat([c.update(JSON.stringify(obj), 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64url');
+}
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [s, exp] of pendingStates) if (exp < now) pendingStates.delete(s);
-  for (const [sid, s] of sessions) if (s.created + SESSION_DAYS * 864e5 < now) sessions.delete(sid);
-}, 60e3).unref();
+function unseal(str) {
+  try {
+    const b = Buffer.from(str, 'base64url');
+    const d = crypto.createDecipheriv('aes-256-gcm', KEY, b.subarray(0, 12));
+    d.setAuthTag(b.subarray(12, 28));
+    return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
+  } catch { return null; }
+}
 
 function parseCookies(req) {
   const out = {};
@@ -57,10 +76,19 @@ function cookie(name, value, maxAgeSec) {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${SECURE ? '; Secure' : ''}`;
 }
 
+// Session: { a: access token, r: refresh token, e: access expiry (ms), u: user, c: created (ms) }
 function getSession(req) {
-  const sid = parseCookies(req).bbm_sid;
-  return sid && sessions.has(sid) ? { sid, s: sessions.get(sid) } : null;
+  const raw = parseCookies(req).bbm_sid;
+  const s = raw && unseal(raw);
+  return s && s.r && s.c + SESSION_DAYS * 864e5 > Date.now() ? s : null;
 }
+
+function sessionCookie(s) {
+  const left = Math.floor((s.c + SESSION_DAYS * 864e5 - Date.now()) / 1000);
+  return cookie('bbm_sid', seal(s), Math.max(left, 0));
+}
+
+/* ---------- OAuth ---------- */
 
 async function tokenRequest(params) {
   const res = await fetch(`${BB_WEB}/site/oauth2/access_token`, {
@@ -73,33 +101,39 @@ async function tokenRequest(params) {
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok || !body.access_token) {
-    throw new Error(`Token request failed (${res.status}): ${body.error_description || body.error || 'unknown error'}`);
+    const err = new Error(`Token request failed (${res.status}): ${body.error_description || body.error || 'unknown error'}`);
+    err.tokenError = true;
+    throw err;
   }
   return body;
 }
 
 function applyTokens(s, t) {
-  s.access = t.access_token;
-  if (t.refresh_token) s.refresh = t.refresh_token;
-  s.expiresAt = Date.now() + (Number(t.expires_in) || 3600) * 1000;
+  s.a = t.access_token;
+  if (t.refresh_token) s.r = t.refresh_token;
+  s.e = Date.now() + (Number(t.expires_in) || 3600) * 1000;
 }
 
-// Returns a valid access token, refreshing it shortly before it expires (one refresh at a time).
-async function accessToken(s, force = false) {
-  if (!force && s.expiresAt - Date.now() > 60e3) return s.access;
-  if (!s.refreshing) {
-    s.refreshing = tokenRequest({ grant_type: 'refresh_token', refresh_token: s.refresh })
-      .then(t => applyTokens(s, t))
-      .finally(() => { s.refreshing = null; });
+// Concurrent requests with the same session share one refresh.
+const refreshing = new Map(); // refresh token -> Promise<token response>
+
+// Makes sure s.a is valid (refreshing shortly before expiry). Returns true if the session changed.
+async function ensureAccess(s, force = false) {
+  if (!force && s.e - Date.now() > 60e3) return false;
+  let p = refreshing.get(s.r);
+  if (!p) {
+    p = tokenRequest({ grant_type: 'refresh_token', refresh_token: s.r });
+    refreshing.set(s.r, p);
+    p.catch(() => {}).finally(() => setTimeout(() => refreshing.delete(s.r), 5000));
   }
-  await s.refreshing;
-  return s.access;
+  applyTokens(s, await p);
+  return true;
 }
 
 /* ---------- handlers ---------- */
 
 function send(res, status, body, headers = {}) {
-  res.writeHead(status, { 'cache-control': 'no-store', ...headers });
+  res.writeHead(status, { 'cache-control': 'no-store', ...SECURITY_HEADERS, ...headers });
   res.end(body);
 }
 
@@ -109,16 +143,15 @@ function json(res, status, obj, headers = {}) {
 
 async function handleAuth(req, res, url) {
   if (url.pathname === '/auth/config' && req.method === 'GET') {
-    const sess = getSession(req);
-    return json(res, 200, { oauth: OAUTH, user: sess ? sess.s.user : null });
+    const s = OAUTH ? getSession(req) : null;
+    return json(res, 200, { oauth: OAUTH, user: s ? s.u || { display_name: 'Bitbucket' } : null });
   }
   if (!OAUTH) return send(res, 404, 'Bitbucket login is not configured on this server.');
 
   if (url.pathname === '/auth/login' && req.method === 'GET') {
     const state = crypto.randomBytes(24).toString('base64url');
-    pendingStates.set(state, Date.now() + 10 * 60e3);
     const target = `${BB_WEB}/site/oauth2/authorize?` + new URLSearchParams({ client_id: CLIENT_ID, response_type: 'code', state });
-    return send(res, 302, '', { location: target, 'set-cookie': cookie('bbm_state', state, 600) });
+    return send(res, 302, '', { location: target, 'set-cookie': cookie('bbm_state', seal({ s: state, x: Date.now() + 10 * 60e3 }), 600) });
   }
 
   if (url.pathname === '/auth/callback' && req.method === 'GET') {
@@ -126,25 +159,21 @@ async function handleAuth(req, res, url) {
       location: '/?auth_error=' + encodeURIComponent(msg),
       'set-cookie': cookie('bbm_state', '', 0),
     });
-    const state = url.searchParams.get('state');
-    const code = url.searchParams.get('code');
     if (url.searchParams.get('error')) return fail(url.searchParams.get('error_description') || url.searchParams.get('error'));
     // The state must match the one this browser started with (protects against login CSRF).
-    if (!state || state !== parseCookies(req).bbm_state || !pendingStates.has(state)) return fail('Login expired or invalid, please try again.');
-    pendingStates.delete(state);
+    const st = unseal(parseCookies(req).bbm_state || '');
+    const state = url.searchParams.get('state');
+    if (!st || !state || st.s !== state || st.x < Date.now()) return fail('Login expired or invalid, please try again.');
+    const code = url.searchParams.get('code');
     if (!code) return fail('No authorization code received.');
     try {
-      const s = { created: Date.now(), user: null, refreshing: null };
+      const s = { c: Date.now(), u: null };
       applyTokens(s, await tokenRequest({ grant_type: 'authorization_code', code }));
       try {
-        const u = await fetch(`${BB_API}/2.0/user`, { headers: { Authorization: 'Bearer ' + s.access } });
-        if (u.ok) { const j = await u.json(); s.user = { display_name: j.display_name, nickname: j.nickname }; }
+        const u = await fetch(`${BB_API}/2.0/user`, { headers: { Authorization: 'Bearer ' + s.a } });
+        if (u.ok) { const j = await u.json(); s.u = { display_name: j.display_name }; }
       } catch { /* display name is optional */ }
-      const sid = crypto.randomBytes(32).toString('base64url');
-      sessions.set(sid, s);
-      res.writeHead(302, { location: '/', 'cache-control': 'no-store', 'set-cookie': [
-        cookie('bbm_sid', sid, SESSION_DAYS * 86400), cookie('bbm_state', '', 0)] });
-      return res.end();
+      return send(res, 302, '', { location: '/', 'set-cookie': [sessionCookie(s), cookie('bbm_state', '', 0)] });
     } catch (err) {
       console.error('OAuth callback:', err.message);
       return fail('Could not complete the Bitbucket login.');
@@ -152,8 +181,6 @@ async function handleAuth(req, res, url) {
   }
 
   if (url.pathname === '/auth/logout' && req.method === 'POST') {
-    const sess = getSession(req);
-    if (sess) sessions.delete(sess.sid);
     return json(res, 200, { ok: true }, { 'set-cookie': cookie('bbm_sid', '', 0) });
   }
   return send(res, 404, 'Not found');
@@ -164,14 +191,14 @@ async function handleProxy(req, res, url) {
   const headers = {};
   for (const h of ['range', 'accept']) if (req.headers[h]) headers[h] = req.headers[h];
 
-  let sess = null;
+  let s = null, changed = false;
   if (req.headers.authorization) {
     headers.authorization = req.headers.authorization;   // token mode: pass the browser's token through
   } else {
-    sess = getSession(req);
+    s = OAUTH ? getSession(req) : null;
     // Session mode: require a custom header. Other sites cannot send it without a CORS preflight,
     // which this server never answers, so they cannot use the session cookie (CSRF protection).
-    if (!sess || req.headers['x-bbm'] !== '1') {
+    if (!s || req.headers['x-bbm'] !== '1') {
       return json(res, 401, { error: { message: 'Not signed in' } }, { 'x-bbm-proxy': '1' });
     }
   }
@@ -180,18 +207,22 @@ async function handleProxy(req, res, url) {
   try {
     let up;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (sess) headers.authorization = 'Bearer ' + await accessToken(sess.s, attempt > 0);
+      if (s) {
+        if (await ensureAccess(s, attempt > 0)) changed = true;
+        headers.authorization = 'Bearer ' + s.a;
+      }
       // fetch follows redirects (e.g. to signed log URLs) and drops Authorization on cross-origin hops.
       up = await fetch(target, { method: req.method, headers });
-      if (!(sess && up.status === 401)) break;            // retry once with a fresh token
+      if (!(s && up.status === 401)) break;                 // retry once with a fresh token
     }
     const out = { 'x-bbm-proxy': '1' };
     for (const h of ['content-type', 'content-range']) if (up.headers.get(h)) out[h] = up.headers.get(h);
+    if (changed) out['set-cookie'] = sessionCookie(s);
     return send(res, up.status, Buffer.from(await up.arrayBuffer()), out);
   } catch (err) {
-    if (sess && /Token request failed/.test(err.message)) {
-      sessions.delete(sess.sid);                            // refresh token revoked: sign in again
-      return json(res, 401, { error: { message: 'Session expired, please sign in again.' } }, { 'x-bbm-proxy': '1' });
+    if (s && err.tokenError) {                              // refresh token revoked: sign in again
+      return json(res, 401, { error: { message: 'Session expired, please sign in again.' } },
+        { 'x-bbm-proxy': '1', 'set-cookie': cookie('bbm_sid', '', 0) });
     }
     return send(res, 502, 'Upstream error: ' + err.message, { 'content-type': 'text/plain', 'x-bbm-proxy': '1' });
   }
@@ -200,6 +231,7 @@ async function handleProxy(req, res, url) {
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
+    if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
     if (url.pathname.startsWith('/auth/')) return await handleAuth(req, res, url);
     if (url.pathname.startsWith('/api/2.0/')) return await handleProxy(req, res, url);
   } catch (err) {
@@ -210,11 +242,12 @@ http.createServer(async (req, res) => {
   if (!file) return send(res, 404, 'Not found');
   fs.readFile(path.join(__dirname, file), (err, data) => {
     if (err) return send(res, 500, '');
-    send(res, 200, data, { 'content-type': TYPES[path.extname(file)] });
+    send(res, 200, data, { 'content-type': TYPES[path.extname(file)], 'cache-control': 'no-cache' });
   });
 }).listen(PORT, HOST, () => {
-  console.log(`Bitbucket Mobile on http://${HOST}:${PORT}`);
+  console.log(`Bitbucket Mobile on http://${HOST}:${PORT} (public URL: ${PUBLIC_URL})`);
   console.log(OAUTH
     ? `Bitbucket login enabled. OAuth callback URL: ${PUBLIC_URL}/auth/callback`
     : 'Bitbucket login disabled (set BITBUCKET_CLIENT_ID and BITBUCKET_CLIENT_SECRET to enable).');
+  if (OAUTH && !process.env.SESSION_SECRET) console.log('SESSION_SECRET not set: sessions end when the server restarts.');
 });

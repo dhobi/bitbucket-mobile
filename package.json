@@ -1,0 +1,13 @@
+{
+  "name": "bitbucket-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimal mobile Bitbucket Cloud client: repositories, build state, pipelines, logs",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,24 @@
+# Render Blueprint: Dashboard -> New -> Blueprint -> pick this repository.
+# Render creates the web service from this file. The only input it asks for is
+# the Bitbucket OAuth consumer key and secret (both may be left empty: then only token login is offered).
+services:
+  - type: web
+    name: bitbucket-mobile
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install --no-audit --no-fund
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      # Bitbucket -> Workspace settings -> OAuth consumers. Callback URL: https://<service>.onrender.com/auth/callback
+      - key: BITBUCKET_CLIENT_ID
+        sync: false
+      - key: BITBUCKET_CLIENT_SECRET
+        sync: false
+      # Encrypts the session cookie; generated once by Render, keeps users signed in across restarts.
+      - key: SESSION_SECRET
+        generateValue: true
+      # PUBLIC_URL is not needed: the server uses Render's RENDER_EXTERNAL_URL.
+      # Set it only when you use a custom domain, e.g. https://bitbucket.example.com

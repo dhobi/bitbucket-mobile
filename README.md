@@ -47,11 +47,28 @@ The app then shows the repositories of the signed-in account.
    `PUBLIC_URL` is the address your phone uses to reach the server, and it must match the callback URL exactly.
    Use HTTPS when the server is reachable beyond your own network (the session cookie is then marked `Secure`).
 
-How it works: the server runs the OAuth 2.0 authorization code flow and keeps the access and refresh tokens in memory.
-It renews access tokens automatically. The browser only gets an HttpOnly session cookie (30 days), and every API call goes through the server.
-After a server restart, users sign in again. Never commit the client secret.
+How it works: the server runs the OAuth 2.0 authorization code flow. It stores the access and refresh tokens AES-256-GCM-encrypted
+in an HttpOnly session cookie (30 days) and renews access tokens automatically. Every API call goes through the server.
+Set `SESSION_SECRET` (any long random string) so sessions survive restarts; without it, everyone signs in again after a restart.
+Never commit the client secret.
 
 When the server is not configured for OAuth, or the app runs on a plain static host, only token login is shown.
+
+## Deploy to Render
+The repository has a Render Blueprint (`render.yaml`): a free web service in Frankfurt with a health check, where Render
+generates the `SESSION_SECRET` automatically. The public URL comes from Render's `RENDER_EXTERNAL_URL`.
+
+1. In Render: **New → Blueprint**, connect this repository and choose the branch to deploy.
+2. Render asks for `BITBUCKET_CLIENT_ID` and `BITBUCKET_CLIENT_SECRET`. You can leave them empty for now. **Apply**.
+3. Once the service is live, note its URL, e.g. `https://bitbucket-mobile.onrender.com`
+   (the server log also prints the exact callback URL).
+4. In Bitbucket, create the OAuth consumer (see above) with callback URL `https://<your-service>.onrender.com/auth/callback`.
+5. In Render, open the service's **Environment** tab, enter the key and secret, and save. Render redeploys, and "Sign in with Bitbucket" appears.
+
+Notes:
+- On the free plan, the service sleeps after 15 minutes without traffic. The first request afterwards takes up to a minute. Sessions are kept.
+- For a custom domain, also set `PUBLIC_URL=https://your.domain` and use that domain in the OAuth callback URL.
+- Token login works on the deployed app as well.
 
 ## Token
 - **Atlassian API token (personal):** enter the token **and** your Atlassian account e-mail address (Basic auth).
