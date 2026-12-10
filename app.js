@@ -104,6 +104,18 @@ function ago(iso) {
   return Math.floor(s / 86400) + 'd ago';
 }
 
+// Elapsed seconds of a pipeline or step: from its start/end timestamps (running: until now),
+// falling back to duration_in_seconds, which Bitbucket only sends for finished items.
+function elapsed(item, startKey = 'started_on') {
+  if (status(item.state).cls === 'paused' && item.duration_in_seconds != null) return item.duration_in_seconds;
+  const start = item[startKey] && Date.parse(item[startKey]);
+  if (start) {
+    const end = item.completed_on ? Date.parse(item.completed_on) : status(item.state).running ? Date.now() : null;
+    if (end) return Math.max(0, (end - start) / 1000);
+  }
+  return item.duration_in_seconds ?? null;
+}
+
 function dur(sec) {
   if (sec == null) return '';
   sec = Math.round(sec);
@@ -406,7 +418,7 @@ async function viewRepo(ws, slug) {
     html += `<a class="card hero" style="color:inherit;text-decoration:none" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
       <div class="big ${st.cls}">${ICON[st.cls]}</div>
       <div class="grow"><div class="name">${esc(main)}: ${esc(st.label)}</div>
-      <div class="sub">#${lastMain.build_number} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${lastMain.duration_in_seconds ? ' · ' + dur(lastMain.duration_in_seconds) : ''}</div></div>
+      <div class="sub">#${lastMain.build_number} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${elapsed(lastMain, 'created_on') != null ? ' · ' + dur(elapsed(lastMain, 'created_on')) : ''}</div></div>
       <span class="chev">&#8250;</span></a>`;
   } else {
     html += `<div class="card hero"><div class="big">${ICON['']}</div>
@@ -463,7 +475,7 @@ async function viewRun(ws, slug, uuid) {
       <dt>Target</dt><dd>${esc(targetLabel(p)) || '–'}</dd>
       ${t.selector && t.selector.type ? `<dt>Trigger</dt><dd>${esc(t.selector.type)}${t.selector.pattern ? ': ' + esc(t.selector.pattern) : ''}</dd>` : ''}
       <dt>Started</dt><dd>${p.created_on ? esc(new Date(p.created_on).toLocaleString()) + ' (' + esc(ago(p.created_on)) + ')' : '–'}</dd>
-      <dt>Duration</dt><dd>${esc(dur(p.duration_in_seconds)) || '–'}</dd>
+      <dt>Duration</dt><dd>${esc(dur(elapsed(p, 'created_on'))) || '–'}${st.running && st.cls !== 'paused' ? ' (so far)' : ''}</dd>
       ${p.creator ? `<dt>By</dt><dd>${esc(p.creator.display_name)}</dd>` : ''}
     </dl>
     ${st.running && st.cls !== 'paused' ? '<button class="btn stop" id="stop">Stop pipeline</button>' : ''}
@@ -570,7 +582,7 @@ function stepItem(s) {
   return `<li data-step="${esc(s.uuid)}"><a class="step" role="button" tabindex="0" aria-expanded="${open}">
     <span class="dot ${ss.cls}"></span>
     <div class="grow"><div class="name">${esc(s.name || 'Step')}</div>
-    <div class="sub">${esc(ss.label)}${s.duration_in_seconds ? ' · ' + dur(s.duration_in_seconds) : ''}</div></div>
+    <div class="sub">${esc(ss.label)}${elapsed(s) != null ? ' · ' + dur(elapsed(s)) : ''}</div></div>
     <span class="chev">${open ? '&#9662;' : '&#8250;'}</span></a>
     ${open ? `<div class="logbox">${logBody(s.uuid)}</div>` : ''}</li>`;
 }
