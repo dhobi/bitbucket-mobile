@@ -31,14 +31,15 @@ Plain HTML/CSS/JS with no build step and no dependencies. It runs in two ways:
 ## Quick start
 
 ```sh
-node server.js          # Node 20+, http://0.0.0.0:8080 (reachable from your phone on the same network)
+node server.js          # Node 20+ (Render uses Node 22), http://0.0.0.0:8080 (reachable from your phone on the same network)
 ```
 
 Open the address on your phone and sign in with an API token (see [Sign-in](#sign-in)).
 For "Sign in with Bitbucket", see [Sign in with Bitbucket](#sign-in-with-bitbucket-oauth).
 
 Without the server, serve the folder statically, for example with `npx serve .` or `python3 -m http.server 8080`.
-The browser then calls `api.bitbucket.org` directly, which allows CORS.
+The browser then calls `api.bitbucket.org` directly, which allows CORS. The page carries its Content-Security-Policy
+as a `<meta>` tag, so it also applies there.
 
 ## Sign-in
 
@@ -74,6 +75,9 @@ Needs the server. The app then shows the repositories of the signed-in Bitbucket
 
 If the key and secret are not set, the app shows token login only.
 
+Any Bitbucket user can sign in to a server that has OAuth configured. They only see what their own account can see,
+but their requests run through your server (see [Known limits](#known-limits)).
+
 ## Configuration
 
 All settings are environment variables of `server.js`:
@@ -84,7 +88,7 @@ All settings are environment variables of `server.js`:
 | `HOST` | `0.0.0.0` | Listen address, `127.0.0.1` for local use only |
 | `BITBUCKET_CLIENT_ID` | – | OAuth consumer key; together with the secret, it enables "Sign in with Bitbucket" |
 | `BITBUCKET_CLIENT_SECRET` | – | OAuth consumer secret |
-| `SESSION_SECRET` | random at startup | Key for the encrypted session cookie. Without it, everyone signs in again after a restart. |
+| `SESSION_SECRET` | random at startup | Secret from which the cookie keys are derived. Use at least 32 random characters (the server warns otherwise). Without it, everyone signs in again after a restart; changing it signs everyone out. |
 | `PUBLIC_URL` | `RENDER_EXTERNAL_URL`, else `http://localhost:PORT` | Address the browser uses to reach the server; the OAuth callback is `PUBLIC_URL/auth/callback` |
 
 Never commit the client secret or the session secret.
@@ -104,30 +108,64 @@ at `/healthz`, has Render generate `SESSION_SECRET`, and takes the public URL fr
 
 Notes:
 - On the free plan, the service sleeps after 15 minutes without traffic. The first request afterwards takes up to a minute.
-  Users stay signed in.
+  Users stay signed in, but the server forgets which sessions were signed out (see [Known limits](#known-limits)).
+- Behind Render's proxy the server reads the client IP for rate limits from `X-Forwarded-For` (only when `RENDER` is set,
+  which Render does automatically).
 - For a custom domain, also set `PUBLIC_URL=https://your.domain` and use that domain in the OAuth callback URL.
 - Every push to `main` deploys automatically.
 
 ## Security
-- **API tokens never reach the server.** With the token sign-in, the browser talks to `api.bitbucket.org` directly.
+
+### Credentials
+- **API tokens never reach the server.** With the token sign-in, the browser sends the token only to
+  `api.bitbucket.org/2.0`, including for paged results. If Bitbucket blocks the browser from loading a step log,
+  the app shows a message instead of retrying through the server.
 - **OAuth tokens never reach page scripts.** The server stores the access and refresh tokens AES-256-GCM-encrypted
-  in an HttpOnly, SameSite=Lax session cookie (30 days; on HTTPS `Secure` and `__Host-` prefixed) and renews access tokens
-  automatically. Separate keys for the session and the login state are derived from `SESSION_SECRET` with HKDF.
-- **CSRF protection:** API calls and sign-out need a custom request header, which other websites cannot send.
-  The OAuth `state` is bound to the browser that started the login and works only once. Logins cannot be started from other sites.
-- **Restricted proxy:** the server only forwards signed-in sessions, and only the API calls the app makes
-  (listing workspaces and repositories, reading pipelines, steps, logs and commits, stopping a pipeline).
-  Everything else, such as merging pull requests, is refused. Redirects are followed only for step logs and only to
-  HTTPS host names that resolve to public addresses. Responses are streamed and cut off at 20 MB, upstream calls time out after 30 s.
+  (16-byte authentication tag) in HttpOnly, SameSite=Lax session cookies: 30 days, and on HTTPS `Secure` with the
+  `__Host-` prefix. Access tokens are renewed automatically.
+- **Separate keys:** the session and the login state use different keys, derived from `SESSION_SECRET` with HKDF.
+
+### Sign-in and sign-out
+- **Login CSRF:** the OAuth `state` is bound to the browser that started the login, expires after 10 minutes and works
+  only once. The callback checks it before anything else, so a link from another site cannot cancel a login.
+  Logins cannot be started from other sites.
+- **Fixed error messages:** login errors reach the page as fixed codes (`denied`, `state`, `failed`), never as text from
+  the URL, and the server never logs free text from the callback URL.
+- **Signing out** needs the same custom header as API calls (so other sites cannot sign you out), deletes the session
+  cookies and blocks the session on the server, so a copied cookie stops working. The app tells you if signing out failed.
+  To revoke the app's access completely, remove it in your Bitbucket account settings.
+
+### Server and proxy
+- **CSRF:** API calls with the session cookie need a custom request header, which other websites cannot send
+  without a CORS preflight that the server never allows.
+- **Restricted proxy:** only signed-in sessions, and only the API calls the app makes: listing workspaces and
+  repositories, reading pipelines, steps, logs and commits, and stopping a pipeline (the only POST). Everything else,
+  such as merging pull requests or downloading source files, is refused.
+- **Redirects** are followed only for step logs, only over HTTPS, and only to host names that resolve to public
+  addresses. The token is never sent to another host.
+- **Resource limits:** responses are streamed and cut off at 20 MB. Bitbucket must answer within 30 s, and a transfer
+  ends after 30 s without data.
 - **Rate limits** per client IP: 600 API calls a minute (8 at a time), 30 sign-in requests a minute, 300 app starts a minute.
 - **Robust request handling:** malformed URLs, cookies and oversized headers get an error response, not a crash.
-- **Signing out** deletes the session cookie and blocks the session on the server, so a copied cookie stops working.
-  This block is kept in memory, so a server restart forgets it. To revoke the app's access completely,
-  remove it in your Bitbucket account settings.
-- **Security headers:** Content-Security-Policy without inline scripts or styles (also as a `<meta>` tag for static hosting),
-  `frame-ancestors 'none'`, `nosniff`, `no-referrer`, and HSTS over HTTPS. `connect-src` allows any HTTPS host because
-  Bitbucket redirects step logs to storage hosts that it does not document.
-- Login errors are shown as fixed messages, never as text taken from the URL.
+- **Static files:** only `index.html`, `app.js` and `style.css` are served.
+
+### Browser protections
+- **Content-Security-Policy** without inline scripts or styles, `frame-ancestors 'none'`, `base-uri 'none'`,
+  `form-action 'self'`. It is also embedded as a `<meta>` tag for static hosting.
+- **Other headers:** `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`,
+  `Permissions-Policy`, `nosniff`, `Referrer-Policy: no-referrer`, and HSTS over HTTPS.
+- **Untrusted data:** everything that comes from Bitbucket (names, commit messages, logs) is escaped before it is shown.
+
+### Known limits
+- **Anyone with a Bitbucket account can sign in** to a server with OAuth configured. They see only their own data,
+  but use your server's bandwidth and rate limits.
+- **Sign-out blocks are kept in memory.** A restart, which on Render's free plan happens after every idle period,
+  forgets them, so a copied session cookie can work again until it expires (30 days).
+- **Rate limits on Render** assume that the last `X-Forwarded-For` entry is the client. This has not been verified;
+  if it is wrong, all visitors share one limit.
+- **`connect-src` allows any HTTPS host**, because Bitbucket redirects step logs to storage hosts it does not document.
+- **"Remember on this device"** stores the API token unencrypted in the browser's localStorage.
+- **Deploys:** every push to `main` deploys automatically, so protect the branch.
 
 ## Files
 
@@ -136,7 +174,7 @@ Notes:
 | `index.html`, `style.css`, `app.js` | The app (hash routing, no framework) |
 | `server.js` | Static files, API proxy, OAuth login, sessions |
 | `render.yaml` | Render Blueprint |
-| `package.json` | Node version and start script for hosting platforms |
+| `package.json` | Node version (22.x) and start script for hosting platforms |
 
 ---
 Created with the help of Claude Code (AI).
