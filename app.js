@@ -272,21 +272,28 @@ function activity(p, steps) {
 const stepsOf = (ws, slug, uuid) => apiAll(`${repoPath(ws, slug)}/pipelines/${enc(uuid)}/steps/?pagelen=100`, 3);
 
 // Runtime of a pipeline: the time its steps really executed (started_on → completed_on, or until now
-// for an executing step), overlaps of parallel steps merged. Time spent waiting for a runner, before
-// or between steps, does not count. Returns { secs, live } or null if no step has started yet.
+// for an executing step). Steps whose times overlap ran in parallel: of such a group only the longest
+// step counts. Time spent waiting for a runner, before or between steps, does not count.
+// Returns { secs, live } or null if no step has started yet; live: the runtime grows with the clock.
 function runtime(steps) {
   const spans = (steps || []).filter(s => s.started_on).map(s => {
     const a = Date.parse(s.started_on);
     const b = s.completed_on ? Date.parse(s.completed_on) : isExecuting(s) ? Date.now() : a;
-    return [a, Math.max(a, b)];
-  }).sort((x, y) => x[0] - y[0]);
+    return { a, b: Math.max(a, b), run: !s.completed_on && isExecuting(s) };
+  }).sort((x, y) => x.a - y.a);
   if (!spans.length) return null;
-  let ms = 0, [a, b] = spans[0];
-  for (const [c, d] of spans.slice(1)) {
-    if (c > b) { ms += b - a; [a, b] = [c, d]; } else b = Math.max(b, d);
+  const groups = [];
+  for (const sp of spans) {
+    const g = groups[groups.length - 1];
+    if (g && sp.a < g.end) { g.list.push(sp); g.end = Math.max(g.end, sp.b); } else groups.push({ end: sp.b, list: [sp] });
   }
-  ms += b - a;
-  return { secs: ms / 1000, live: steps.some(isExecuting) };
+  let ms = 0, live = false;
+  for (const { list } of groups) {
+    const longest = Math.max(...list.map(sp => sp.b - sp.a));
+    ms += longest;
+    if (list.some(sp => sp.run && sp.b - sp.a === longest)) live = true;
+  }
+  return { secs: ms / 1000, live };
 }
 
 // Runtime shown with a ticker while a step executes.
@@ -298,7 +305,8 @@ function runtimeHtml(steps) {
 
 // Runtimes of finished pipelines never change: load their steps once and keep the result
 // (seconds, or -1 if no step ran) in localStorage, for at most RT_MAX pipelines.
-const RT_KEY = 'bbm.runtimes', RT_MAX = 1000;
+const RT_KEY = 'bbm.runtimes2', RT_MAX = 1000;
+localStorage.removeItem('bbm.runtimes');   // cache of the earlier calculation (overlaps merged)
 const runtimes = new Map((() => { try { return JSON.parse(localStorage.getItem(RT_KEY)) || []; } catch { return []; } })());
 const finished = p => !status(p.state).running;
 const knownRuntime = p => { const v = runtimes.get(p.uuid); return v == null || v < 0 ? null : v; };
