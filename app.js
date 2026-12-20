@@ -327,7 +327,7 @@ function viewLogin(errMsg) {
   $view.innerHTML = header({ title: 'Bitbucket Mobile', sub: 'Repositories and pipelines on the go', large: true }) + `
     ${serverConfig.oauth ? `<div class="card">
       <a class="btn" href="/auth/login" style="margin-top:0">Sign in with Bitbucket</a>
-      <p class="hint">Shows the repositories of your Bitbucket account. The login is handled by this app's server; the token never reaches the browser.</p>
+      <p class="hint">Sign in with your Bitbucket account to see the repositories of all your workspaces. Bitbucket asks you once to allow access.</p>
     </div>
     <p class="divider">or use a token</p>` : ''}
     <form class="card" id="login" autocomplete="off">
