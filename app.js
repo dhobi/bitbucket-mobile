@@ -617,8 +617,12 @@ function repoSub(r) {
 
 function repoBars(full) {
   const st = repoStates.get(full);
-  const hist = (st && st.hist) || [];
-  return `<span class="bars${hist.pending ? ' pending' : ''}" aria-hidden="true">${hist.map(h => `<i class="${h.cls}" data-h="${h.px}px"></i>`).join('')}</span>`;
+  const t = st && st.trend;
+  if (!t) return '<span class="bars" aria-hidden="true"></span>';
+  // Until all runtimes are known, flat placeholder bars (never a mix of right and wrong heights).
+  const bars = t.pending ? Array.from({ length: Math.min(LIST_BARS, t.bars.length + t.missing.length) }, () => ({ cls: '', pct: 60 }))
+    : t.bars.slice(-LIST_BARS);
+  return `<span class="bars${t.pending ? ' pending' : ''}" aria-hidden="true">${bars.map(b => `<i class="${b.cls}" data-h="${b.pct}%"></i>`).join('')}</span>`;
 }
 
 /* ---------- pipeline state per repository (repo list) ---------- */
@@ -642,18 +646,23 @@ function repoDot(full) {
   return `<span class="dot ${st.cls}" title="${esc(label)}" role="img" aria-label="Last pipeline: ${esc(label)}"></span>`;
 }
 
-// Mini history of the last 8 runs; bar heights are runtimes from the steps (see runtime()).
-// Until the runtimes of all finished runs are known the bars stay flat (pending), so that
-// heights are never a mix of right and wrong values.
-function histOf(runs, steps) {
-  const list = runs.slice(0, 8).reverse();
-  const secs = list.map(p => finished(p) ? (runtimes.has(p.uuid) ? Math.max(0, runtimes.get(p.uuid)) : null)
-    : p === runs[0] && steps ? ((runtime(steps) || {}).secs || 0) : 0);
-  const bars = list.map(p => ({ cls: listStatus(p.state).cls, px: 14 }));
-  if (secs.includes(null)) return Object.assign(bars, { pending: true });
+// Duration chart of a repository, shared by the repository page and the list (whose small bars
+// are the newest LIST_BARS bars of the same chart): the last TREND_RUNS finished runs whose steps
+// executed, oldest first, with heights in % of the longest of them. A run whose runtime is not
+// loaded yet takes a place too and makes the chart pending (missing: those runs).
+const TREND_RUNS = 12, LIST_BARS = 8, LIST_PAGELEN = 15;
+function trendOf(runs) {
+  const picked = [];
+  for (const p of runs) {
+    if (picked.length === TREND_RUNS) break;
+    if (finished(p) && (!runtimes.has(p.uuid) || runtimes.get(p.uuid) >= 0)) picked.push(p);
+  }
+  const missing = picked.filter(p => !runtimes.has(p.uuid));
+  const list = picked.filter(p => runtimes.has(p.uuid)).reverse();
+  const secs = list.map(knownRuntime);
   const max = Math.max(1, ...secs);
-  bars.forEach((b, i) => { b.px = Math.round(6 + 16 * secs[i] / max); });
-  return bars;
+  const bars = list.map((p, i) => ({ p, secs: secs[i], cls: listStatus(p.state).cls, pct: Math.max(10, Math.round(100 * secs[i] / max)) }));
+  return { bars, missing, pending: missing.length > 0 };
 }
 
 function repoStateOf(runs, steps) {
@@ -662,7 +671,7 @@ function repoStateOf(runs, steps) {
   let st = listStatus(p.state);
   if (st.cls === 'run') st = activity(p, steps);
   return { ...st, none: false, build: num(p.build_number), when: p.completed_on || p.created_on,
-    hist: histOf(runs, steps), runs: runs.slice(0, 8), steps };
+    trend: trendOf(runs), runs: runs.slice(0, LIST_PAGELEN) };
 }
 
 // Loads the runtimes behind the mini history of repositories on screen, 2 at a time.
@@ -670,7 +679,7 @@ const rtQueue = [];
 let rtWorkers = 0;
 function queueRuntimes(full) {
   const st = repoStates.get(full);
-  if (!st || !st.hist || !st.hist.pending || rtQueue.includes(full)) return;
+  if (!st || !st.trend || !st.trend.pending || rtQueue.includes(full)) return;
   rtQueue.push(full);
   while (rtWorkers < 2 && rtQueue.length) runRuntimeWorker();
 }
@@ -682,10 +691,12 @@ async function runRuntimeWorker() {
       const st = repoStates.get(full);
       if (!visibleRepos.has(full) || !st || !st.runs) continue;
       const [ws, slug] = full.split('/');
-      await loadRuntimes(ws, slug, st.runs, 1);
+      // Runs without executed steps free their place for older ones: load until the chart is complete.
+      let trend = trendOf(st.runs);
+      while (trend.pending && await loadRuntimes(ws, slug, trend.missing, 1)) trend = trendOf(st.runs);
       const cur = repoStates.get(full);
       if (!cur || !cur.runs) continue;
-      cur.hist = histOf(cur.runs, cur.steps);
+      cur.trend = trendOf(cur.runs);
       const li = [...document.querySelectorAll('li[data-repo]')].find(el => el.dataset.repo === full);
       if (li) li.querySelector('.bars').outerHTML = repoBars(full);
     }
@@ -739,7 +750,7 @@ async function runStateWorker() {
       const [ws, slug] = full.split('/');
       let st;
       try {
-        const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=8`);
+        const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=${LIST_PAGELEN}`);
         const runs = (page && page.values) || [];
         const steps = runs[0] && listStatus(runs[0].state).cls === 'run' ? await stepsOf(ws, slug, runs[0].uuid).catch(() => null) : null;
         st = repoStateOf(runs, steps);
@@ -847,7 +858,7 @@ async function viewRepo(ws, slug) {
       <div class="sub">${esc(st.label)} · #${num(lastMain.build_number)} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${rtSpan(lastMain, stepMap.get(lastMain.uuid), ' · ')}</div></div></div>
       ${msg || who ? `<div class="commit">${who ? avatar(who) : ''}<div class="grow"><div class="msg">${esc(msg || 'Commit ' + shortHash(lastMain))}</div>
         <div class="by">${[who, shortHash(lastMain)].filter(Boolean).map(esc).join(' · ')}</div></div></div>` : ''}
-      <div data-trend>${trendHtml(runs.filter(p => !isActive(p)))}</div>
+      <div data-trend>${trendHtml(runs)}</div>
     </a>`;
   } else {
     html += `<div class="card"><div class="hero"><div class="big" aria-hidden="true">${ICON['']}</div>
@@ -883,13 +894,15 @@ async function viewRepo(ws, slug) {
 
   // Runtimes of the finished runs come from their steps; fill them in once loaded.
   const shown = [lastMain, ...runs.filter(p => !isActive(p)).slice(0, 20)].filter(Boolean);
-  if (await loadRuntimes(ws, slug, shown) && seq === renderSeq && $view.dataset.key === key) {
+  let got = await loadRuntimes(ws, slug, shown), t = trendOf(runs), more;
+  while (t.pending && (more = await loadRuntimes(ws, slug, t.missing))) { got += more; t = trendOf(runs); }
+  if (got && seq === renderSeq && $view.dataset.key === key) {
     $view.querySelectorAll('[data-rt]').forEach(el => {
       const p = runs.find(x => x.uuid === el.dataset.rt);
       if (p) el.outerHTML = rtSpan(p, null, el.dataset.pre || '');
     });
     const $t = $view.querySelector('[data-trend]');
-    if ($t) $t.innerHTML = trendHtml(runs.filter(p => !isActive(p)));
+    if ($t) $t.innerHTML = trendHtml(runs);
   }
 }
 
@@ -900,15 +913,13 @@ function rtSpan(p, steps, pre = '') {
   return `<span data-rt="${esc(p.uuid)}" data-pre="${esc(pre)}">${inner ? esc(pre) + inner : ''}</span>`;
 }
 
-function trendHtml(finished) {
-  const list = finished.filter(p => knownRuntime(p) != null).slice(0, 12).reverse();
-  if (list.length < 2) return '';
-  const secs = list.map(knownRuntime);
-  const max = Math.max(1, ...secs);
-  const avg = secs.reduce((a, b) => a + b, 0) / secs.length;
-  return `<div class="trend"><div class="legend"><span>Duration · last ${list.length} runs</span><span>avg ${dur(avg)}</span></div>
-    <div class="tbars" role="img" aria-label="Durations of the last ${list.length} runs, average ${dur(avg)}">${list.map((p, i) =>
-      `<i class="${listStatus(p.state).cls}" data-h="${Math.max(10, Math.round(100 * secs[i] / max))}%" title="#${num(p.build_number)} · ${dur(secs[i])}"></i>`).join('')}</div></div>`;
+function trendHtml(runs) {
+  const { bars, pending } = trendOf(runs);
+  if (pending || bars.length < 2) return '';
+  const avg = bars.reduce((a, b) => a + b.secs, 0) / bars.length;
+  return `<div class="trend"><div class="legend"><span>Duration · last ${bars.length} runs</span><span>avg ${dur(avg)}</span></div>
+    <div class="tbars" role="img" aria-label="Durations of the last ${bars.length} runs, average ${dur(avg)}">${bars.map(b =>
+      `<i class="${b.cls}" data-h="${b.pct}%" title="#${num(b.p.build_number)} · ${dur(b.secs)}"></i>`).join('')}</div></div>`;
 }
 
 function runCard(ws, slug, p, st, steps) {
