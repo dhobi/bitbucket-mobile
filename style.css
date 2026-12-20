@@ -215,3 +215,6 @@ a.card:active { background: var(--soft); }
   .row { -webkit-touch-callout: none; }
 }
 .badge.queued .pdot { background: var(--blue); }
+.btn.first { margin-top: 0; }
+label.check { display: flex; gap: 8px; align-items: center; color: inherit; flex-wrap: wrap; }
+label.check input { width: auto; }

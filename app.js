@@ -18,6 +18,16 @@ let repoChip = 'all';             // all | running | failed | pinned
 let pins = new Set(loadPins());
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
+// The Content-Security-Policy allows no inline style attributes, so colours and bar heights are
+// passed as data attributes and set here through the DOM.
+function applyDataStyles(root) {
+  root.querySelectorAll('[data-bg]').forEach(el => { el.style.background = el.dataset.bg; el.removeAttribute('data-bg'); });
+  root.querySelectorAll('[data-h]').forEach(el => { el.style.height = el.dataset.h; el.removeAttribute('data-h'); });
+}
+new MutationObserver(muts => {
+  for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) { applyDataStyles(n); if (n.matches('[data-bg],[data-h]')) applyDataStyles(n.parentNode); }
+}).observe(document.getElementById('view'), { childList: true, subtree: true });
+
 /* ---------- auth ---------- */
 
 function loadAuth() {
@@ -30,13 +40,19 @@ function saveAuth(a, remember) {
   (remember ? localStorage : sessionStorage).setItem(STORE_KEY, JSON.stringify(a));
 }
 
-function clearAuth() {
-  if (auth && auth.mode === 'oauth') fetch('/auth/logout', { method: 'POST' }).catch(() => {});
+// Signs out. With "Sign in with Bitbucket" the server ends the session; if that fails, the user
+// is told, because the session cookie would otherwise sign them in again on the next visit.
+async function clearAuth() {
+  if (auth && auth.mode === 'oauth') {
+    const res = await fetch('/auth/logout', { method: 'POST', headers: { 'X-BBM': '1' } }).catch(() => null);
+    if (!res || !res.ok) { alert('Signing out failed. Check your connection and try again.'); return false; }
+  }
   localStorage.removeItem(STORE_KEY);
   sessionStorage.removeItem(STORE_KEY);
   auth = null;
   repoCache = null;
   repoStates.clear();
+  return true;
 }
 
 function authHeader(a) {
@@ -63,12 +79,17 @@ function togglePin(full) {
 // All API calls then go through the server's /api/2.0 proxy.
 const PROXY = '/api/2.0';
 
+// Paths are relative to /2.0. Absolute URLs (the "next" links of paged results) are only accepted
+// on api.bitbucket.org/2.0, so credentials are never sent anywhere else.
 function requestFor(path, a, extraHeaders = {}) {
-  if (a.mode === 'oauth') {
-    const rel = path.startsWith('http') ? path.replace(/^https:\/\/api\.bitbucket\.org\/2\.0/, '') : path;
-    return { url: PROXY + rel, headers: { 'X-BBM': '1', ...extraHeaders } };
+  let rel = path;
+  if (/^[a-z]+:/i.test(path)) {
+    if (!path.startsWith(API + '/')) throw new Error('Refused to follow a link outside api.bitbucket.org.');
+    rel = path.slice(API.length);
   }
-  return { url: path.startsWith('http') ? path : API + path, headers: { Authorization: authHeader(a), ...extraHeaders } };
+  if (!rel.startsWith('/')) throw new Error('Invalid API path.');
+  if (a.mode === 'oauth') return { url: PROXY + rel, headers: { 'X-BBM': '1', ...extraHeaders } };
+  return { url: API + rel, headers: { Authorization: authHeader(a), ...extraHeaders } };
 }
 
 async function api(path, opts = {}, a = auth) {
@@ -103,6 +124,9 @@ const enc = encodeURIComponent;
 const repoPath = (ws, slug) => `/repositories/${enc(ws)}/${enc(slug)}`;
 
 /* ---------- helpers ---------- */
+
+// Build numbers are integers from Bitbucket; anything else is shown as "?".
+const num = n => (Number.isSafeInteger(+n) && n !== '' && n != null ? String(+n) : '?');
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -277,7 +301,7 @@ function initials(name) {
   const parts = String(name || '?').trim().split(/[\s._@-]+/).filter(Boolean);
   return ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
 }
-const avatar = name => `<span class="avatar" style="background:${avColor(name)}" title="${esc(name)}" aria-hidden="true">${esc(initials(name))}</span>`;
+const avatar = name => `<span class="avatar" data-bg="${avColor(name)}" title="${esc(name)}" aria-hidden="true">${esc(initials(name))}</span>`;
 const accountName = () => (auth.user && (auth.user.display_name || auth.user.nickname)) || auth.email || auth.workspace || 'Bitbucket';
 
 function header({ title, sub = '', back, right = '', large = false }) {
@@ -301,16 +325,24 @@ function toast(msg) {
   toastTimer = setTimeout(() => $toast.classList.remove('show'), 2200);
 }
 
+// Route parts of the URL hash, decoded. Malformed parts and "." / ".." give an empty route.
+function hashParts() {
+  try {
+    const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+    return parts.some(x => x === '.' || x === '..') ? [''] : parts;
+  } catch { return ['']; }
+}
+
 function showError(err) {
-  const parts = location.hash.replace(/^#\/?/, '').split('/');
-  const back = parts[0] === 'run' && parts.length === 4 ? `#/repo/${parts[1]}/${parts[2]}` : parts[0] === 'repo' ? '#/' : null;
+  const parts = hashParts();
+  const back = parts[0] === 'run' && parts.length === 4 ? `#/repo/${enc(parts[1])}/${enc(parts[2])}` : parts[0] === 'repo' ? '#/' : null;
   const head = header({ title: back ? 'Error' : 'Bitbucket', back });
   $view.classList.remove('has-bar');
   if (err.status === 401) {
     $view.innerHTML = head + `<div class="card"><p class="error">${auth && auth.mode === 'oauth'
       ? 'Your Bitbucket session has expired (401).' : 'Authentication failed (401). Check your token.'}</p>
       <button class="btn" id="relogin">Sign in again</button></div>`;
-    document.getElementById('relogin').onclick = () => { clearAuth(); location.hash = ''; route(); };
+    document.getElementById('relogin').onclick = async () => { if (await clearAuth()) { location.hash = ''; route(); } };
     return;
   }
   $view.innerHTML = head + `<div class="card"><p class="error">${esc(err.message)}</p></div>`;
@@ -326,7 +358,7 @@ const restoreScroll = () => window.scrollTo(0, scrollMem.get(location.hash) || 0
 function viewLogin(errMsg) {
   $view.innerHTML = header({ title: 'Bitbucket Mobile', sub: 'Repositories and pipelines on the go', large: true }) + `
     ${serverConfig.oauth ? `<div class="card">
-      <a class="btn" href="/auth/login" style="margin-top:0">Sign in with Bitbucket</a>
+      <a class="btn first" href="/auth/login">Sign in with Bitbucket</a>
       <p class="hint">Sign in with your Bitbucket account to see the repositories of all your workspaces. Bitbucket asks you once to allow access.</p>
     </div>
     <p class="divider">or use a token</p>` : ''}
@@ -337,8 +369,8 @@ function viewLogin(errMsg) {
       <input id="email" type="email" autocapitalize="off" spellcheck="false" placeholder="you@example.com">
       <label for="ws">Workspace <span class="hint">(optional, limits the list)</span></label>
       <input id="ws" type="text" autocapitalize="off" spellcheck="false" placeholder="my-workspace">
-      <label style="display:flex;gap:8px;align-items:center;color:inherit">
-        <input id="remember" type="checkbox" style="width:auto"> Remember on this device
+      <label class="check">
+        <input id="remember" type="checkbox"> Remember on this device <span class="hint">(stores the token unencrypted in this browser)</span>
       </label>
       ${errMsg ? `<p class="error">${esc(errMsg)}</p>` : ''}
       <button class="btn" type="submit">Sign in</button>
@@ -406,7 +438,7 @@ function reposHeader() {
     sub: '<span id="summary"></span>',
     large: true,
     right: `<button class="icon-btn" id="refresh" aria-label="Refresh">${SVG.refresh}</button>
-      <button class="avatar lg" id="account" style="background:${avColor(name)}" aria-label="Signed in as ${esc(name)}. Sign out">${esc(initials(name))}</button>`,
+      <button class="avatar lg" id="account" data-bg="${avColor(name)}" aria-label="Signed in as ${esc(name)}. Sign out">${esc(initials(name))}</button>`,
   });
 }
 
@@ -523,7 +555,7 @@ function repoSub(r) {
 function repoBars(full) {
   const st = repoStates.get(full);
   const hist = (st && st.hist) || [];
-  return `<span class="bars" aria-hidden="true">${hist.map(h => `<i class="${h.cls}" style="height:${h.px}px"></i>`).join('')}</span>`;
+  return `<span class="bars" aria-hidden="true">${hist.map(h => `<i class="${h.cls}" data-h="${h.px}px"></i>`).join('')}</span>`;
 }
 
 /* ---------- pipeline state per repository (repo list) ---------- */
@@ -559,7 +591,7 @@ function repoStateOf(runs, steps) {
   if (!p) return { none: true };
   let st = listStatus(p.state);
   if (st.cls === 'run') st = activity(p, steps);
-  return { ...st, none: false, build: p.build_number, when: p.completed_on || p.created_on, hist: histOf(runs) };
+  return { ...st, none: false, build: num(p.build_number), when: p.completed_on || p.created_on, hist: histOf(runs) };
 }
 
 function onRepoState(full) {
@@ -682,7 +714,7 @@ async function viewRepo(ws, slug) {
 
   const main = (repo.mainbranch && repo.mainbranch.name) || 'main';
   const runs = page.values || [];
-  runs.forEach(p => buildNumbers.set(p.uuid, p.build_number));
+  runs.forEach(p => buildNumbers.set(p.uuid, num(p.build_number)));
   // On the repo page, paused pipelines (waiting for a manual step) count as finished, not active.
   const isActive = p => { const st = status(p.state); return st.running && st.cls !== 'paused'; };
   const running = runs.filter(isActive);
@@ -712,7 +744,7 @@ async function viewRepo(ws, slug) {
     html += `<a class="card" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
       <div class="hero"><div class="big ${st.cls}" aria-hidden="true">${ICON[st.cls]}</div>
       <div class="grow"><div class="title">${esc(phrase)}</div>
-      <div class="sub">${esc(st.label)} · #${lastMain.build_number} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${secs != null ? ' · ' + dur(secs) : ''}</div></div></div>
+      <div class="sub">${esc(st.label)} · #${num(lastMain.build_number)} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${secs != null ? ' · ' + dur(secs) : ''}</div></div></div>
       ${msg || who ? `<div class="commit">${who ? avatar(who) : ''}<div class="grow"><div class="msg">${esc(msg || 'Commit ' + shortHash(lastMain))}</div>
         <div class="by">${[who, shortHash(lastMain)].filter(Boolean).map(esc).join(' · ')}</div></div></div>` : ''}
       ${trendHtml(runs.filter(p => !isActive(p)))}
@@ -758,7 +790,7 @@ function trendHtml(finished) {
   const avg = secs.reduce((a, b) => a + b, 0) / secs.length;
   return `<div class="trend"><div class="legend"><span>Duration · last ${list.length} runs</span><span>avg ${dur(avg)}</span></div>
     <div class="tbars" role="img" aria-label="Durations of the last ${list.length} runs, average ${dur(avg)}">${list.map((p, i) =>
-      `<i class="${listStatus(p.state).cls}" style="height:${Math.max(10, Math.round(100 * secs[i] / max))}%" title="#${p.build_number} · ${dur(secs[i])}"></i>`).join('')}</div></div>`;
+      `<i class="${listStatus(p.state).cls}" data-h="${Math.max(10, Math.round(100 * secs[i] / max))}%" title="#${num(p.build_number)} · ${dur(secs[i])}"></i>`).join('')}</div></div>`;
 }
 
 function runCard(ws, slug, p, st, steps) {
@@ -770,12 +802,12 @@ function runCard(ws, slug, p, st, steps) {
   return `<li class="swipe" data-run="${esc(p.uuid)}">
     <a class="row runcard" draggable="false" href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
       <div class="line"><span class="dot ${st.cls}"></span>
-        <div class="grow"><div class="name"><span>#${p.build_number} ${esc(refLabel(p))}</span></div><div class="sub run">${what}</div></div>
+        <div class="grow"><div class="name"><span>#${num(p.build_number)} ${esc(refLabel(p))}</span></div><div class="sub run">${what}</div></div>
         <span class="meta">${timer(p, 'created_on')}</span></div>
       ${segs}
       ${who ? `<div class="line">${avatar(who)}<span class="sub">${esc([who, shortHash(p)].filter(Boolean).join(' · '))}</span></div>` : ''}
     </a>
-    <div class="actions"><button class="act stop" data-stop="${esc(p.uuid)}" data-build="${p.build_number}">${SVG.stop}Stop</button></div></li>`;
+    <div class="actions"><button class="act stop" data-stop="${esc(p.uuid)}" data-build="${num(p.build_number)}">${SVG.stop}Stop</button></div></li>`;
 }
 
 function recentRow(ws, slug, p) {
@@ -784,7 +816,7 @@ function recentRow(ws, slug, p) {
   const secs = elapsed(p, 'created_on');
   return `<a class="row" href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
     <span class="dot ${st.cls}" title="${esc(st.label)}"></span>
-    <div class="grow"><div class="name"><span>#${p.build_number} ${esc(refLabel(p))}</span></div>
+    <div class="grow"><div class="name"><span>#${num(p.build_number)} ${esc(refLabel(p))}</span></div>
     <div class="sub">${esc([st.label, clock(p.created_on), who].filter(Boolean).join(' · '))}</div></div>
     <span class="meta">${secs != null ? dur(secs) : ''}</span></a>`;
 }
@@ -826,7 +858,7 @@ async function viewRun(ws, slug, uuid) {
   const base = `${repoPath(ws, slug)}/pipelines/${enc(uuid)}`;
   const [p, steps] = await Promise.all([api(base), apiAll(`${base}/steps/?pagelen=100`, 5).catch(() => [])]);
   if (seq !== renderSeq) return;
-  buildNumbers.set(uuid, p.build_number);
+  buildNumbers.set(uuid, num(p.build_number));
   if (!curRun || curRun.uuid !== uuid) { logCache.clear(); selStep = null; userSel = false; }
   curRun = { ws, slug, uuid, steps, p, paused: status(p.state).cls === 'paused', commit: curRun && curRun.uuid === uuid ? curRun.commit : null };
   if (!userSel || !steps.some(s => s.uuid === selStep)) selStep = defaultStep(steps);
@@ -850,11 +882,11 @@ function drawRun() {
   const st = activity(p, steps);
   const t = p.target || {};
   const who = authorName(commit) || (p.creator && p.creator.display_name) || '';
-  const bb = `https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${p.build_number}`;
+  const bb = `https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${num(p.build_number)}`;
   const live = st.running && st.cls !== 'paused';
   const secs = elapsed(p, 'created_on');
   let html = header({
-    title: `#${p.build_number} · ${slug}`,
+    title: `#${num(p.build_number)} · ${slug}`,
     sub: esc([refLabel(p), shortHash(p), who].filter(Boolean).join(' · ')),
     back: `#/repo/${enc(ws)}/${enc(slug)}`,
     right: `<a class="icon-btn" href="${bb}" target="_blank" rel="noopener" aria-label="Open in Bitbucket">${SVG.ext}</a>`,
@@ -889,7 +921,7 @@ function drawRun() {
   if ($stop) {
     $stop.onclick = async () => {
       $stop.disabled = true;
-      const ok = await stopRun(ws, slug, uuid, p.build_number);
+      const ok = await stopRun(ws, slug, uuid, num(p.build_number));
       if (ok) {
         $stop.textContent = 'Stop requested';
         setTimeout(() => guarded(() => viewRun(ws, slug, uuid)), 1500);
@@ -928,22 +960,19 @@ function cleanLog(t) {
   return t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
-// Fetch the log of a step. Tries api.bitbucket.org directly; if the browser blocks it
-// (for example CORS on a redirect target), retries via the optional same-origin proxy (server.js).
+// Fetch the log of a step: with the token sign-in directly from api.bitbucket.org (the token never
+// goes to this app's server), with "Sign in with Bitbucket" through the server's proxy.
 async function fetchLog(path, full) {
   const rq = requestFor(path, auth, full ? {} : { Range: `bytes=-${LOG_TAIL}` });
-  const headers = rq.headers;
   let res;
   try {
-    res = await fetch(rq.url, { headers });
-    if (auth.mode === 'oauth' && res.status === 401) { const err = new Error('Session expired (401).'); err.status = 401; throw err; }
-  } catch (e) {
-    if (e.status) throw e;
-    try { res = await fetch('/api/2.0' + path, { headers }); } catch { res = null; }
-    if (!res || !res.headers.get('x-bbm-proxy')) {
-      throw new Error('The browser could not load the log (blocked cross-origin request). Start the app with "node server.js" to load logs through the local proxy.');
-    }
+    res = await fetch(rq.url, { headers: rq.headers });
+  } catch {
+    const err = new Error('The browser could not load this log (Bitbucket blocked the cross-origin request). Open the pipeline in Bitbucket to read it.');
+    err.blocked = true;
+    throw err;
   }
+  if (res.status === 401) { const err = new Error(auth.mode === 'oauth' ? 'Session expired (401).' : 'Authentication failed (401).'); err.status = 401; throw err; }
   if (res.status === 416) return { text: '', truncated: false };  // empty log
   if (res.status === 404) return { none: true };
   if (!res.ok) {
@@ -1070,7 +1099,7 @@ $view.addEventListener('click', async e => {
   if (pin) { togglePin(pin.dataset.pin); drawRepoList(); updateCounts(); return; }
   const stop = e.target.closest('[data-stop]');
   if (stop) {
-    const [, ws, slug] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+    const [, ws, slug] = hashParts();
     stop.disabled = true;
     const ok = await stopRun(ws, slug, stop.dataset.stop, stop.dataset.build);
     closeSwipes();
@@ -1080,7 +1109,7 @@ $view.addEventListener('click', async e => {
   if (e.target.closest('#refresh')) { refresh(); return; }
   if (e.target.closest('#account')) {
     if (confirm(auth && auth.mode === 'oauth' ? `Signed in as ${accountName()}.\nSign out of Bitbucket?` : 'Sign out and forget the token?')) {
-      clearAuth(); location.hash = ''; route();
+      if (await clearAuth()) { location.hash = ''; route(); }
     }
   }
 });
@@ -1232,7 +1261,7 @@ function route(force = false) {
   clearTimeout(pollTimer);
   closeSwipes();
   if (!auth) { $view.classList.remove('has-bar'); viewLogin(); return Promise.resolve(); }
-  const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+  const parts = hashParts();
   if (parts[0] !== 'run') $view.classList.remove('has-bar');
   if (parts[0] === 'repo' && parts.length === 3) return guarded(() => viewRepo(parts[1], parts[2]));
   if (parts[0] === 'run' && parts.length === 4) return guarded(() => viewRun(parts[1], parts[2], parts[3]));
@@ -1252,6 +1281,12 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && au
 // Startup: ask the server (if there is one) whether Bitbucket login is available and whether
 // this browser already has a session. On a plain static host this request fails and token login stays.
 let serverConfig = { oauth: false };
+// The server only sends these codes; any other value shows the generic message.
+const AUTH_ERRORS = {
+  denied: 'Bitbucket login failed: access was not granted.',
+  state: 'Bitbucket login failed: the login expired or was started elsewhere. Please try again.',
+  failed: 'Bitbucket login failed. Please try again.',
+};
 (async () => {
   const params = new URLSearchParams(location.search);
   const authError = params.get('auth_error');
@@ -1263,7 +1298,7 @@ let serverConfig = { oauth: false };
   } catch { /* static hosting: no server */ }
   if (!auth && serverConfig.user) auth = { mode: 'oauth', user: serverConfig.user };
   if (auth && auth.mode === 'oauth' && !serverConfig.user) auth = null;
-  if (authError && !auth) return viewLogin('Bitbucket login failed: ' + authError);
+  if (authError && !auth) return viewLogin(AUTH_ERRORS[authError] || AUTH_ERRORS.failed);
   if (authOk && !auth) return viewLogin('Bitbucket accepted the login, but the browser did not keep the session cookie. Check that cookies are allowed for this site, and look at the server log for details.');
   route();
 })();

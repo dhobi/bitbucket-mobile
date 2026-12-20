@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#161a1d" media="(prefers-color-scheme: dark)">
   <meta name="referrer" content="no-referrer">
+  <!-- Same policy as server.js sends, for static hosting without the server -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https:; img-src 'self' data:; base-uri 'none'; form-action 'self'">
   <title>Bitbucket Mobile</title>
   <link rel="stylesheet" href="style.css">
 </head>

@@ -53,8 +53,10 @@ Works in both modes.
 Required scopes: `read:workspace:bitbucket` (to list your workspaces), `read:repository:bitbucket`, `read:pipeline:bitbucket`,
 and `write:pipeline:bitbucket` (to stop runs). Access tokens cannot list workspaces: enter the workspace for them.
 
-The token stays in the browser: in sessionStorage, or in localStorage if "Remember on this device" is checked.
-When the server is used, it forwards the token to Bitbucket and stores nothing.
+The token stays in the browser: in sessionStorage, or in localStorage if "Remember on this device" is checked
+(unencrypted, so only use that on your own device). The browser sends it directly to `api.bitbucket.org`;
+it never passes through this app's server. If Bitbucket's servers block the browser from loading a step log,
+the app says so and links to the pipeline in Bitbucket.
 
 ### Sign in with Bitbucket (OAuth)
 Needs the server. The app then shows the repositories of the signed-in Bitbucket account.
@@ -108,13 +110,25 @@ Notes:
 - Every push to `main` deploys automatically.
 
 ## Security
+- **API tokens never reach the server.** With the token sign-in, the browser talks to `api.bitbucket.org` directly.
 - **OAuth tokens never reach page scripts.** The server stores the access and refresh tokens AES-256-GCM-encrypted
-  in an HttpOnly, SameSite=Lax session cookie (30 days, `Secure` over HTTPS) and renews access tokens automatically.
-- **CSRF protection:** API calls with the session cookie need a custom request header, which other websites cannot send.
-  The OAuth `state` is bound to the browser that started the login.
-- **Security headers:** Content-Security-Policy, `nosniff`, `no-referrer`, and HSTS over HTTPS.
-- **Signing out** deletes the session cookie. To revoke the app's access completely, remove it in your Bitbucket account settings.
-- The server only forwards requests to `api.bitbucket.org/2.0`, and only serves the app's own files.
+  in an HttpOnly, SameSite=Lax session cookie (30 days; on HTTPS `Secure` and `__Host-` prefixed) and renews access tokens
+  automatically. Separate keys for the session and the login state are derived from `SESSION_SECRET` with HKDF.
+- **CSRF protection:** API calls and sign-out need a custom request header, which other websites cannot send.
+  The OAuth `state` is bound to the browser that started the login and works only once. Logins cannot be started from other sites.
+- **Restricted proxy:** the server only forwards signed-in sessions, and only the API calls the app makes
+  (listing workspaces and repositories, reading pipelines, steps, logs and commits, stopping a pipeline).
+  Everything else, such as merging pull requests, is refused. Redirects are followed only for step logs and only to
+  public HTTPS hosts. Responses are streamed and cut off at 20 MB, upstream calls time out after 30 s.
+- **Rate limits** per client IP: 600 API calls a minute (8 at a time) and 30 sign-in requests a minute.
+- **Robust request handling:** malformed URLs, cookies and oversized headers get an error response, not a crash.
+- **Signing out** deletes the session cookie and blocks the session on the server, so a copied cookie stops working.
+  This block is kept in memory, so a server restart forgets it. To revoke the app's access completely,
+  remove it in your Bitbucket account settings.
+- **Security headers:** Content-Security-Policy without inline scripts or styles (also as a `<meta>` tag for static hosting),
+  `frame-ancestors 'none'`, `nosniff`, `no-referrer`, and HSTS over HTTPS. `connect-src` allows any HTTPS host because
+  Bitbucket redirects step logs to storage hosts that it does not document.
+- Login errors are shown as fixed messages, never as text taken from the URL.
 
 ## Files
 
