@@ -100,6 +100,7 @@ input { width: 100%; padding: 12px; font-size: 16px; border: 1px solid var(--lin
 .bars i { width: 4px; border-radius: 2px; background: var(--idle); display: block; }
 .bars i.ok { background: var(--green); } .bars i.fail { background: var(--red); }
 .bars i.run, .bars i.queued { background: var(--blue); }
+.bars.pending i { opacity: .4; }   /* runtimes still loading */
 
 /* grouped list (recent runs) */
 .group { background: var(--card); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }

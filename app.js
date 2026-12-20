@@ -311,7 +311,7 @@ const runtimes = new Map((() => { try { return JSON.parse(localStorage.getItem(R
 const finished = p => !status(p.state).running;
 const knownRuntime = p => { const v = runtimes.get(p.uuid); return v == null || v < 0 ? null : v; };
 const rtPending = new Set();
-async function loadRuntimes(ws, slug, list) {
+async function loadRuntimes(ws, slug, list, parallel = 3) {
   const todo = list.filter(p => finished(p) && !runtimes.has(p.uuid) && !rtPending.has(p.uuid));
   todo.forEach(p => rtPending.add(p.uuid));
   let got = 0;
@@ -324,7 +324,7 @@ async function loadRuntimes(ws, slug, list) {
       } catch { /* leave unknown, try again next time */ } finally { rtPending.delete(p.uuid); }
     }
   };
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all(Array.from({ length: parallel }, worker));
   if (got) {
     const keep = [...runtimes].slice(-RT_MAX);
     try { localStorage.setItem(RT_KEY, JSON.stringify(keep)); } catch { /* storage full: memory only */ }
@@ -618,7 +618,7 @@ function repoSub(r) {
 function repoBars(full) {
   const st = repoStates.get(full);
   const hist = (st && st.hist) || [];
-  return `<span class="bars" aria-hidden="true">${hist.map(h => `<i class="${h.cls}" data-h="${h.px}px"></i>`).join('')}</span>`;
+  return `<span class="bars${hist.pending ? ' pending' : ''}" aria-hidden="true">${hist.map(h => `<i class="${h.cls}" data-h="${h.px}px"></i>`).join('')}</span>`;
 }
 
 /* ---------- pipeline state per repository (repo list) ---------- */
@@ -642,11 +642,18 @@ function repoDot(full) {
   return `<span class="dot ${st.cls}" title="${esc(label)}" role="img" aria-label="Last pipeline: ${esc(label)}"></span>`;
 }
 
-function histOf(runs) {
+// Mini history of the last 8 runs; bar heights are runtimes from the steps (see runtime()).
+// Until the runtimes of all finished runs are known the bars stay flat (pending), so that
+// heights are never a mix of right and wrong values.
+function histOf(runs, steps) {
   const list = runs.slice(0, 8).reverse();
-  const secs = list.map(p => knownRuntime(p) ?? elapsed(p, 'created_on') ?? 0);
+  const secs = list.map(p => finished(p) ? (runtimes.has(p.uuid) ? Math.max(0, runtimes.get(p.uuid)) : null)
+    : p === runs[0] && steps ? ((runtime(steps) || {}).secs || 0) : 0);
+  const bars = list.map(p => ({ cls: listStatus(p.state).cls, px: 14 }));
+  if (secs.includes(null)) return Object.assign(bars, { pending: true });
   const max = Math.max(1, ...secs);
-  return list.map((p, i) => ({ cls: listStatus(p.state).cls, px: Math.round(6 + 16 * secs[i] / max) }));
+  bars.forEach((b, i) => { b.px = Math.round(6 + 16 * secs[i] / max); });
+  return bars;
 }
 
 function repoStateOf(runs, steps) {
@@ -654,7 +661,37 @@ function repoStateOf(runs, steps) {
   if (!p) return { none: true };
   let st = listStatus(p.state);
   if (st.cls === 'run') st = activity(p, steps);
-  return { ...st, none: false, build: num(p.build_number), when: p.completed_on || p.created_on, hist: histOf(runs) };
+  return { ...st, none: false, build: num(p.build_number), when: p.completed_on || p.created_on,
+    hist: histOf(runs, steps), runs: runs.slice(0, 8), steps };
+}
+
+// Loads the runtimes behind the mini history of repositories on screen, 2 at a time.
+const rtQueue = [];
+let rtWorkers = 0;
+function queueRuntimes(full) {
+  const st = repoStates.get(full);
+  if (!st || !st.hist || !st.hist.pending || rtQueue.includes(full)) return;
+  rtQueue.push(full);
+  while (rtWorkers < 2 && rtQueue.length) runRuntimeWorker();
+}
+async function runRuntimeWorker() {
+  rtWorkers++;
+  try {
+    while (rtQueue.length) {
+      const full = rtQueue.shift();
+      const st = repoStates.get(full);
+      if (!visibleRepos.has(full) || !st || !st.runs) continue;
+      const [ws, slug] = full.split('/');
+      await loadRuntimes(ws, slug, st.runs, 1);
+      const cur = repoStates.get(full);
+      if (!cur || !cur.runs) continue;
+      cur.hist = histOf(cur.runs, cur.steps);
+      const li = [...document.querySelectorAll('li[data-repo]')].find(el => el.dataset.repo === full);
+      if (li) li.querySelector('.bars').outerHTML = repoBars(full);
+    }
+  } finally {
+    rtWorkers--;
+  }
 }
 
 function onRepoState(full) {
@@ -711,6 +748,7 @@ async function runStateWorker() {
       }
       repoStates.set(full, { ...st, at: Date.now(), loading: false });
       onRepoState(full);
+      queueRuntimes(full);
     }
   } finally {
     stateWorkers--;
@@ -731,7 +769,7 @@ function observeRepoStates($list) {
   repoObserver = new IntersectionObserver(entries => {
     for (const e of entries) {
       const full = e.target.dataset.repo;
-      if (e.isIntersecting) { visibleRepos.add(full); queueRepoState(full); }
+      if (e.isIntersecting) { visibleRepos.add(full); queueRepoState(full); queueRuntimes(full); }
       else visibleRepos.delete(full);
     }
   }, { rootMargin: '200px 0px' });
