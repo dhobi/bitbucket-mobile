@@ -35,5 +35,9 @@ and `PUBLIC_URL`.
 - The server only passes on the few API calls the app needs.
 - Known limit: anyone with a Bitbucket account can sign in to your instance and see their own repositories.
 
+## License
+
+[MIT](LICENSE)
+
 ---
 Created with the help of Claude Code (AI).

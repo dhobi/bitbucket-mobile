@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "Minimal mobile Bitbucket Cloud client: repositories, build state, pipelines, logs",
+  "license": "MIT",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
