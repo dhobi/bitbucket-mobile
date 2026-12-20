@@ -49,6 +49,8 @@ async function clearAuth() {
   }
   localStorage.removeItem(STORE_KEY);
   sessionStorage.removeItem(STORE_KEY);
+  localStorage.removeItem(RT_KEY);
+  runtimes.clear();
   auth = null;
   repoCache = null;
   repoStates.clear();
@@ -268,6 +270,59 @@ function activity(p, steps) {
 }
 
 const stepsOf = (ws, slug, uuid) => apiAll(`${repoPath(ws, slug)}/pipelines/${enc(uuid)}/steps/?pagelen=100`, 3);
+
+// Runtime of a pipeline: the time its steps really executed (started_on → completed_on, or until now
+// for an executing step), overlaps of parallel steps merged. Time spent waiting for a runner, before
+// or between steps, does not count. Returns { secs, live } or null if no step has started yet.
+function runtime(steps) {
+  const spans = (steps || []).filter(s => s.started_on).map(s => {
+    const a = Date.parse(s.started_on);
+    const b = s.completed_on ? Date.parse(s.completed_on) : isExecuting(s) ? Date.now() : a;
+    return [a, Math.max(a, b)];
+  }).sort((x, y) => x[0] - y[0]);
+  if (!spans.length) return null;
+  let ms = 0, [a, b] = spans[0];
+  for (const [c, d] of spans.slice(1)) {
+    if (c > b) { ms += b - a; [a, b] = [c, d]; } else b = Math.max(b, d);
+  }
+  ms += b - a;
+  return { secs: ms / 1000, live: steps.some(isExecuting) };
+}
+
+// Runtime shown with a ticker while a step executes.
+function runtimeHtml(steps) {
+  const rt = runtime(steps);
+  if (!rt) return '';
+  return rt.live ? `<span data-since="${Math.round(Date.now() - rt.secs * 1000)}">${dur(rt.secs)}</span>` : esc(dur(rt.secs));
+}
+
+// Runtimes of finished pipelines never change: load their steps once and keep the result
+// (seconds, or -1 if no step ran) in localStorage, for at most RT_MAX pipelines.
+const RT_KEY = 'bbm.runtimes', RT_MAX = 1000;
+const runtimes = new Map((() => { try { return JSON.parse(localStorage.getItem(RT_KEY)) || []; } catch { return []; } })());
+const finished = p => !status(p.state).running;
+const knownRuntime = p => { const v = runtimes.get(p.uuid); return v == null || v < 0 ? null : v; };
+const rtPending = new Set();
+async function loadRuntimes(ws, slug, list) {
+  const todo = list.filter(p => finished(p) && !runtimes.has(p.uuid) && !rtPending.has(p.uuid));
+  todo.forEach(p => rtPending.add(p.uuid));
+  let got = 0;
+  const worker = async () => {
+    for (let p; (p = todo.shift());) {
+      try {
+        const rt = runtime(await stepsOf(ws, slug, p.uuid));
+        runtimes.set(p.uuid, rt ? Math.round(rt.secs) : -1);
+        got++;
+      } catch { /* leave unknown, try again next time */ } finally { rtPending.delete(p.uuid); }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (got) {
+    const keep = [...runtimes].slice(-RT_MAX);
+    try { localStorage.setItem(RT_KEY, JSON.stringify(keep)); } catch { /* storage full: memory only */ }
+  }
+  return got;
+}
 
 function refLabel(p) {
   const t = p.target || {};
@@ -581,7 +636,7 @@ function repoDot(full) {
 
 function histOf(runs) {
   const list = runs.slice(0, 8).reverse();
-  const secs = list.map(p => elapsed(p, 'created_on') || 0);
+  const secs = list.map(p => knownRuntime(p) ?? elapsed(p, 'created_on') ?? 0);
   const max = Math.max(1, ...secs);
   return list.map((p, i) => ({ cls: listStatus(p.state).cls, px: Math.round(6 + 16 * secs[i] / max) }));
 }
@@ -738,16 +793,15 @@ async function viewRepo(ws, slug) {
   if (lastMain) {
     const st = listStatus(lastMain.state);
     const phrase = st.cls === 'ok' ? `${main} is green` : st.cls === 'fail' ? `${main} is red` : `${main}: ${st.label.toLowerCase()}`;
-    const secs = elapsed(lastMain, 'created_on');
     const who = authorName(commit) || (lastMain.creator && lastMain.creator.display_name) || '';
     const msg = commit && commit.message ? commit.message.split('\n')[0] : '';
     html += `<a class="card" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
       <div class="hero"><div class="big ${st.cls}" aria-hidden="true">${ICON[st.cls]}</div>
       <div class="grow"><div class="title">${esc(phrase)}</div>
-      <div class="sub">${esc(st.label)} · #${num(lastMain.build_number)} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${secs != null ? ' · ' + dur(secs) : ''}</div></div></div>
+      <div class="sub">${esc(st.label)} · #${num(lastMain.build_number)} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${rtSpan(lastMain, stepMap.get(lastMain.uuid), ' · ')}</div></div></div>
       ${msg || who ? `<div class="commit">${who ? avatar(who) : ''}<div class="grow"><div class="msg">${esc(msg || 'Commit ' + shortHash(lastMain))}</div>
         <div class="by">${[who, shortHash(lastMain)].filter(Boolean).map(esc).join(' · ')}</div></div></div>` : ''}
-      ${trendHtml(runs.filter(p => !isActive(p)))}
+      <div data-trend>${trendHtml(runs.filter(p => !isActive(p)))}</div>
     </a>`;
   } else {
     html += `<div class="card"><div class="hero"><div class="big" aria-hidden="true">${ICON['']}</div>
@@ -780,12 +834,30 @@ async function viewRepo(ws, slug) {
   };
   if (first) restoreScroll();
   if (running.length) schedulePoll(() => guarded(() => viewRepo(ws, slug)));
+
+  // Runtimes of the finished runs come from their steps; fill them in once loaded.
+  const shown = [lastMain, ...runs.filter(p => !isActive(p)).slice(0, 20)].filter(Boolean);
+  if (await loadRuntimes(ws, slug, shown) && seq === renderSeq && $view.dataset.key === key) {
+    $view.querySelectorAll('[data-rt]').forEach(el => {
+      const p = runs.find(x => x.uuid === el.dataset.rt);
+      if (p) el.outerHTML = rtSpan(p, null, el.dataset.pre || '');
+    });
+    const $t = $view.querySelector('[data-trend]');
+    if ($t) $t.innerHTML = trendHtml(runs.filter(p => !isActive(p)));
+  }
+}
+
+// Runtime of a pipeline for the repo page; empty until the steps of a finished run are loaded.
+function rtSpan(p, steps, pre = '') {
+  const known = knownRuntime(p);
+  const inner = known != null ? esc(dur(known)) : !finished(p) && steps ? runtimeHtml(steps) : '';
+  return `<span data-rt="${esc(p.uuid)}" data-pre="${esc(pre)}">${inner ? esc(pre) + inner : ''}</span>`;
 }
 
 function trendHtml(finished) {
-  const list = finished.filter(p => elapsed(p, 'created_on') != null).slice(0, 12).reverse();
+  const list = finished.filter(p => knownRuntime(p) != null).slice(0, 12).reverse();
   if (list.length < 2) return '';
-  const secs = list.map(p => elapsed(p, 'created_on'));
+  const secs = list.map(knownRuntime);
   const max = Math.max(1, ...secs);
   const avg = secs.reduce((a, b) => a + b, 0) / secs.length;
   return `<div class="trend"><div class="legend"><span>Duration · last ${list.length} runs</span><span>avg ${dur(avg)}</span></div>
@@ -803,7 +875,7 @@ function runCard(ws, slug, p, st, steps) {
     <a class="row runcard" draggable="false" href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
       <div class="line"><span class="dot ${st.cls}"></span>
         <div class="grow"><div class="name"><span>#${num(p.build_number)} ${esc(refLabel(p))}</span></div><div class="sub run">${what}</div></div>
-        <span class="meta">${timer(p, 'created_on')}</span></div>
+        <span class="meta">${steps ? runtimeHtml(steps) : ''}</span></div>
       ${segs}
       ${who ? `<div class="line">${avatar(who)}<span class="sub">${esc([who, shortHash(p)].filter(Boolean).join(' · '))}</span></div>` : ''}
     </a>
@@ -813,12 +885,11 @@ function runCard(ws, slug, p, st, steps) {
 function recentRow(ws, slug, p) {
   const st = listStatus(p.state);
   const who = p.creator && p.creator.display_name;
-  const secs = elapsed(p, 'created_on');
   return `<a class="row" href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
     <span class="dot ${st.cls}" title="${esc(st.label)}"></span>
     <div class="grow"><div class="name"><span>#${num(p.build_number)} ${esc(refLabel(p))}</span></div>
     <div class="sub">${esc([st.label, clock(p.created_on), who].filter(Boolean).join(' · '))}</div></div>
-    <span class="meta">${secs != null ? dur(secs) : ''}</span></a>`;
+    <span class="meta">${rtSpan(p)}</span></a>`;
 }
 
 async function stopRun(ws, slug, uuid, build) {
@@ -884,7 +955,8 @@ function drawRun() {
   const who = authorName(commit) || (p.creator && p.creator.display_name) || '';
   const bb = `https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${num(p.build_number)}`;
   const live = st.running && st.cls !== 'paused';
-  const secs = elapsed(p, 'created_on');
+  const rt = runtime(steps), secs = rt && rt.secs;
+  if (rt && finished(p) && !runtimes.has(p.uuid)) runtimes.set(p.uuid, Math.round(rt.secs));
   let html = header({
     title: `#${num(p.build_number)} · ${slug}`,
     sub: esc([refLabel(p), shortHash(p), who].filter(Boolean).join(' · ')),
@@ -893,10 +965,10 @@ function drawRun() {
   });
 
   let line;
-  if (st.cls === 'run' || st.cls === 'warn') line = `${timer(p, 'created_on')} so far${st.k ? ` · step ${st.k} of ${st.n}` : ''}`;
-  else if (st.cls === 'queued') line = `${timer(p, 'created_on')} · waiting for a runner`;
-  else if (st.cls === 'paused') line = `waiting for a manual step${secs != null ? ' · ' + dur(secs) : ''}`;
-  else line = `${secs != null ? 'took ' + dur(secs) + ' · ' : ''}${esc(ago(p.completed_on || p.created_on))}`;
+  if (st.cls === 'run' || st.cls === 'warn') line = `${rt ? runtimeHtml(steps) + ' so far' : 'starting'}${st.k ? ` · step ${st.k} of ${st.n}` : ''}`;
+  else if (st.cls === 'queued') line = `${rt ? runtimeHtml(steps) + ' so far · ' : ''}waiting for a runner`;
+  else if (st.cls === 'paused') line = `waiting for a manual step${rt ? ' · ' + dur(secs) : ''}`;
+  else line = `${rt ? 'took ' + dur(secs) + ' · ' : ''}${esc(ago(p.completed_on || p.created_on))}`;
   const pulse = st.cls === 'run' || st.cls === 'queued';
   html += `<div class="status-line"><span class="badge ${st.cls}">${pulse ? '<i class="pdot"></i>' : ''}${esc(st.label)}</span><span>${line}</span></div>`;
   const trig = t.selector && t.selector.type ? t.selector.type + (t.selector.pattern ? ': ' + t.selector.pattern : '') : '';
