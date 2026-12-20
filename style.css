@@ -20,6 +20,8 @@ button { font: inherit; color: inherit; }
 main { max-width: 720px; margin: 0 auto; padding: 0 16px calc(env(safe-area-inset-bottom) + 24px); }
 main.has-bar { padding-bottom: calc(env(safe-area-inset-bottom) + 96px); }
 svg { flex: none; }
+.grow { flex: 1; min-width: 0; }
+.commit .msg, .commit .by { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- header ---------- */
 .top { display: flex; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top) + 20px) 0 12px; }
@@ -164,7 +166,6 @@ input { width: 100%; padding: 12px; font-size: 16px; border: 1px solid var(--lin
 .log { margin: 0; height: 52vh; min-height: 240px; overflow: auto; padding: 6px 16px 14px; touch-action: pan-y;
   font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; -webkit-overflow-scrolling: touch; }
 .log .ln { white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 4px; }
-.log .ln.copied { background: rgba(87, 157, 255, .25); }
 .log .ln.cmd { color: var(--log-muted); }
 .logmsg { padding: 12px 16px 18px; font-size: 14px; color: var(--log-muted); }
 .logmsg.error { color: #fd9891; }
@@ -211,7 +212,6 @@ a.card:active { background: var(--soft); }
 .loghint { display: none; margin: 0; padding: 0 16px 12px; font-size: 12px; color: var(--log-muted); }
 @media (pointer: coarse) {
   .loghint { display: block; }
-  .log { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .row { -webkit-touch-callout: none; }
 }
 .badge.queued .pdot { background: var(--blue); }

@@ -834,6 +834,11 @@ async function viewRun(ws, slug, uuid) {
   const [, commit] = await Promise.all([sel ? loadLog(sel, false) : null, commitInfo(ws, slug, p.target && p.target.commit && p.target.commit.hash)]);
   if (seq !== renderSeq) return;
   curRun.commit = commit;
+  // Do not re-render while the user selects text in the log: the selection would be lost.
+  const selection = getSelection();
+  const selecting = !first && String(selection) && selection.anchorNode && selection.anchorNode.parentElement
+    && selection.anchorNode.parentElement.closest('.log');
+  if (selecting) { schedulePoll(() => guarded(() => viewRun(ws, slug, uuid))); return; }
   $view.dataset.key = key;
   drawRun();
   if (first) { restoreScroll(); scrollTabIntoView(); }
@@ -909,7 +914,7 @@ function logPanel(steps) {
     <div class="tabs" role="tablist">${steps.map(s =>
       `<button class="tab" role="tab" data-tab="${esc(s.uuid)}" aria-selected="${s.uuid === selStep}" tabindex="${s.uuid === selStep ? 0 : -1}"><i class="tdot ${stepStatus(s).cls}"></i>${esc(s.name || 'Step')}</button>`).join('')}</div>
     <div role="tabpanel">${sel ? logBody(sel.uuid) : '<p class="logmsg">Select a step to see its log.</p>'}</div>
-    <p class="loghint">Swipe sideways to switch steps · long-press a line to copy it</p>
+    <p class="loghint">Swipe sideways to switch steps</p>
   </section>`;
 }
 
@@ -1030,15 +1035,6 @@ function switchStep(dir, focusTab) {
   if (n !== i) selStep && selectStep(curRun.steps[n].uuid, focusTab);
 }
 
-function copyLine(ln) {
-  const done = ok => toast(ok ? 'Line copied' : 'Copying is not available here');
-  ln.classList.add('copied');
-  setTimeout(() => ln.classList.remove('copied'), 700);
-  if (navigator.vibrate) navigator.vibrate(10);
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ln.textContent).then(() => done(true), () => done(false));
-  else done(false);
-}
-
 /* ---------- interactions ---------- */
 
 $view.addEventListener('click', async e => {
@@ -1125,13 +1121,11 @@ $view.addEventListener('pointerdown', e => {
   }
   const log = e.target.closest('.log');
   if (log && e.pointerType !== 'mouse') {
-    const ln = e.target.closest('.ln');
-    logGesture = { x: e.clientX, y: e.clientY, t: Date.now(), copied: false, timer: ln ? setTimeout(() => { logGesture && (logGesture.copied = true); copyLine(ln); }, 550) : null };
+    logGesture = { x: e.clientX, y: e.clientY, t: Date.now() };
   }
 });
 
 $view.addEventListener('pointermove', e => {
-  if (logGesture && logGesture.timer && Math.hypot(e.clientX - logGesture.x, e.clientY - logGesture.y) > 10) { clearTimeout(logGesture.timer); logGesture.timer = null; }
   if (!swipe.li || e.pointerId !== swipe.id) return;
   const dx = e.clientX - swipe.x0, dy = e.clientY - swipe.y0;
   if (!swipe.active) {
@@ -1153,9 +1147,8 @@ $view.addEventListener('pointermove', e => {
 
 function endSwipe(e) {
   if (logGesture) {
-    clearTimeout(logGesture.timer);
     const dx = e.clientX - logGesture.x, dy = e.clientY - logGesture.y;
-    if (e.type === 'pointerup' && !logGesture.copied && Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy) && Date.now() - logGesture.t < 800) {
+    if (e.type === 'pointerup' && !String(getSelection()) && Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy) && Date.now() - logGesture.t < 800) {
       switchStep(dx < 0 ? 1 : -1);
     }
     logGesture = null;

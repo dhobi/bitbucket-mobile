@@ -25,7 +25,7 @@ Plain HTML/CSS/JS with no build step and no dependencies. It runs in two ways:
   - A dark log panel with step tabs (swipe sideways to switch steps).
   - A **Stop pipeline** button at the bottom.
   - The view refreshes every 5 seconds while the pipeline runs.
-- **Step logs:** the app loads the last 64 KB first, and you can load the full log. Logs of running steps update live. Long-press a line to copy it.
+- **Step logs:** the app loads the last 64 KB first, and you can load the full log. Logs of running steps update live.
 - **Pull down to refresh** on every page; light and dark mode follow the system.
 
 ## Quick start
