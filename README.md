@@ -10,7 +10,6 @@ Sign in with your Bitbucket account, or with an API token.
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/dhobi/bitbucket-mobile)
 
 1. Click the button. Render reads `render.yaml` and sets everything up (free plan).
-   This repository is private: install [Render's GitHub App](https://github.com/apps/render) on it first.
 2. Render asks for `BITBUCKET_CLIENT_ID` and `BITBUCKET_CLIENT_SECRET`. Leave them empty for now;
    sign-in with an API token works right away.
 3. For "Sign in with Bitbucket", add an OAuth consumer in Bitbucket
