@@ -87,7 +87,7 @@ input { width: 100%; padding: 12px; font-size: 16px; border: 1px solid var(--lin
 .act.pin { background: var(--grey); } .act.open { background: var(--blue); } .act.stop { background: var(--red); width: 96px; }
 .row { position: relative; display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 12px 14px;
   background: var(--card); border-radius: 14px; color: inherit; text-decoration: none; box-shadow: var(--shadow);
-  transition: transform .22s ease; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+  transition: transform .22s ease, margin-right .22s ease; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 .swipe.open .row { border-radius: 14px 0 0 14px; }
 .row:active { background: var(--soft); }
 .row .grow { flex: 1; min-width: 0; }

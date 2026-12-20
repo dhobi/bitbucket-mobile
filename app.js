@@ -298,7 +298,7 @@ function avColor(name) {
   return AV_COLORS[Math.abs(h) % AV_COLORS.length];
 }
 function initials(name) {
-  const parts = String(name || '?').trim().split(/[\s._@-]+/).filter(Boolean);
+  const parts = String(name || '?').trim().replace(/@.*$/, '').split(/[\s._@-]+/).filter(Boolean);
   return ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
 }
 const avatar = name => `<span class="avatar" data-bg="${avColor(name)}" title="${esc(name)}" aria-hidden="true">${esc(initials(name))}</span>`;
@@ -1131,14 +1131,14 @@ const actionsWidth = li => li.querySelector('.actions').offsetWidth;
 function openSwipe(li) {
   closeSwipes(li);
   li.classList.add('open');
-  li.querySelector('.row').style.transform = `translateX(${-actionsWidth(li)}px)`;
+  li.querySelector('.row').style.marginRight = `${actionsWidth(li)}px`;
 }
 
 function closeSwipes(except) {
   document.querySelectorAll('.swipe.open').forEach(li => {
     if (li === except) return;
     li.classList.remove('open');
-    li.querySelector('.row').style.transform = '';
+    li.querySelector('.row').style.marginRight = '';
   });
 }
 
@@ -1171,7 +1171,7 @@ $view.addEventListener('pointermove', e => {
   if (x > 0) x = 0;
   if (x < -w) x = -w - (-w - x) * 0.25;        // rubber band past the actions
   swipe.dx = dx;
-  swipe.row.style.transform = `translateX(${x}px)`;
+  swipe.row.style.marginRight = `${-x}px`;   // shrink the row so its name stays readable
 });
 
 function endSwipe(e) {
@@ -1190,7 +1190,7 @@ function endSwipe(e) {
   li.classList.remove('dragging');
   li.dataset.swiped = Date.now();
   if (base + dx < -actionsWidth(li) / 2) openSwipe(li);
-  else { li.classList.remove('open'); row.style.transform = ''; }
+  else { li.classList.remove('open'); row.style.marginRight = ''; }
 }
 let logGesture = null;
 $view.addEventListener('pointerup', endSwipe);
