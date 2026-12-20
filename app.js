@@ -1298,7 +1298,7 @@ const AUTH_ERRORS = {
   } catch { /* static hosting: no server */ }
   if (!auth && serverConfig.user) auth = { mode: 'oauth', user: serverConfig.user };
   if (auth && auth.mode === 'oauth' && !serverConfig.user) auth = null;
-  if (authError && !auth) return viewLogin(AUTH_ERRORS[authError] || AUTH_ERRORS.failed);
+  if (authError && !auth) return viewLogin(Object.hasOwn(AUTH_ERRORS, authError) ? AUTH_ERRORS[authError] : AUTH_ERRORS.failed);
   if (authOk && !auth) return viewLogin('Bitbucket accepted the login, but the browser did not keep the session cookie. Check that cookies are allowed for this site, and look at the server log for details.');
   route();
 })();

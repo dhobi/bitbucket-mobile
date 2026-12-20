@@ -38,8 +38,7 @@ Open the address on your phone and sign in with an API token (see [Sign-in](#sig
 For "Sign in with Bitbucket", see [Sign in with Bitbucket](#sign-in-with-bitbucket-oauth).
 
 Without the server, serve the folder statically, for example with `npx serve .` or `python3 -m http.server 8080`.
-The browser then calls `api.bitbucket.org` directly, which allows CORS. If your browser blocks loading step logs
-in this mode, use the server: the app then loads logs through it automatically.
+The browser then calls `api.bitbucket.org` directly, which allows CORS.
 
 ## Sign-in
 
@@ -119,8 +118,8 @@ Notes:
 - **Restricted proxy:** the server only forwards signed-in sessions, and only the API calls the app makes
   (listing workspaces and repositories, reading pipelines, steps, logs and commits, stopping a pipeline).
   Everything else, such as merging pull requests, is refused. Redirects are followed only for step logs and only to
-  public HTTPS hosts. Responses are streamed and cut off at 20 MB, upstream calls time out after 30 s.
-- **Rate limits** per client IP: 600 API calls a minute (8 at a time) and 30 sign-in requests a minute.
+  HTTPS host names that resolve to public addresses. Responses are streamed and cut off at 20 MB, upstream calls time out after 30 s.
+- **Rate limits** per client IP: 600 API calls a minute (8 at a time), 30 sign-in requests a minute, 300 app starts a minute.
 - **Robust request handling:** malformed URLs, cookies and oversized headers get an error response, not a crash.
 - **Signing out** deletes the session cookie and blocks the session on the server, so a copied cookie stops working.
   This block is kept in memory, so a server restart forgets it. To revoke the app's access completely,

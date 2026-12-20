@@ -25,6 +25,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
+const dns = require('dns').promises;
+const net = require('net');
 
 const PORT = +process.env.PORT || 8080;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -50,6 +52,10 @@ const FILES = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
   'referrer-policy': 'no-referrer',
   // connect-src stays https: because step logs (token sign-in) are redirected to storage hosts that are not documented.
   'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
@@ -68,7 +74,8 @@ function seal(obj, key = KEYS.session) {
 function unseal(str, key = KEYS.session) {
   try {
     const b = Buffer.from(str, 'base64url');
-    const d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12));
+    if (b.length < 29) return null;                          // 12 IV + 16 tag + at least 1 byte
+    const d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12), { authTagLength: 16 });
     d.setAuthTag(b.subarray(12, 28));
     return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
   } catch { return null; }
@@ -218,19 +225,21 @@ async function handleAuth(req, res, url) {
   if (url.pathname === '/auth/callback' && req.method === 'GET') {
     // Only fixed error codes go to the page (no free text from the URL), see AUTH_ERRORS in app.js.
     const fail = code => send(res, 302, '', { location: '/?auth_error=' + code, 'set-cookie': cookie(CK + 'state', '', 0) });
-    const error = url.searchParams.get('error');
-    if (error) {
-      console.log('OAuth callback: Bitbucket returned error', String(error).slice(0, 60));
-      return fail(error === 'access_denied' ? 'denied' : 'failed');
-    }
     // The state must match the one this browser started with (protects against login CSRF), once.
+    // Checked first, so a link from another site cannot cancel a login in progress.
     const st = unseal(parseCookies(req)[CK + 'state'] || '', KEYS.state);
     const state = url.searchParams.get('state');
     if (!st || !state || st.s !== state || st.x < Date.now() || usedStates.has(state)) {
       console.log(`OAuth callback: state check failed (state cookie ${st ? 'present' : 'missing'}, state param ${state ? 'present' : 'missing'})`);
-      return fail('state');
+      return send(res, 302, '', { location: '/?auth_error=state' });
     }
     usedStates.set(state, st.x);
+    const error = url.searchParams.get('error');
+    if (error) {
+      const safe = /^[a-z_]{1,40}$/.test(error) ? error : 'other';   // never log free text from the URL
+      console.log('OAuth callback: Bitbucket returned error', safe);
+      return fail(error === 'access_denied' ? 'denied' : 'failed');
+    }
     const code = url.searchParams.get('code');
     if (!code) return fail('failed');
     try {
@@ -284,17 +293,45 @@ function allowed(method, pathname) {
   return (ALLOW[method] || []).some(re => re.test(pathname));
 }
 
+// True for loopback, private, link-local, carrier-grade NAT and other non-public addresses.
+function privateAddress(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19));
+  }
+  const v = ip.toLowerCase();
+  if (v.startsWith('::ffff:')) return privateAddress(v.slice(7));
+  return v === '::' || v === '::1' || /^f[cd]/.test(v) || /^fe[89ab]/.test(v) || v.startsWith('ff');
+}
+
+// A redirect target for step logs must be https on a public host name that resolves to public addresses.
+async function checkRedirect(next) {
+  const host = next.hostname.replace(/\.$/, '').toLowerCase();
+  const bad = next.protocol !== 'https:' || !host || net.isIP(host.replace(/^\[|\]$/g, '')) || !host.includes('.')
+    || /(^|\.)(localhost|local|internal|lan|home|corp|intranet)$/.test(host);
+  if (bad) throw new Error('Refused redirect to ' + next.protocol + '//' + host);
+  const addrs = await dns.lookup(host, { all: true }).catch(() => []);
+  if (!addrs.length || addrs.some(a => privateAddress(a.address))) throw new Error('Refused redirect to ' + host);
+}
+
+// fetch with a timeout for the response headers only; the body has its own idle timeout (pipeBody).
+async function timedFetch(url, opts) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(Object.assign(new Error('Timeout'), { name: 'TimeoutError' })), UPSTREAM_TIMEOUT);
+  try { return await fetch(url, { ...opts, signal: ctrl.signal }); } finally { clearTimeout(timer); }
+}
+
 // Follows redirects by hand: only for step logs, only to public https hosts, never with the token.
 async function upstream(target, method, headers, logRequest) {
   let urlNow = target, hdrs = headers;
   for (let hop = 0; hop < 4; hop++) {
-    const r = await fetch(urlNow, { method, headers: hdrs, redirect: 'manual', signal: AbortSignal.timeout(UPSTREAM_TIMEOUT) });
+    const r = await timedFetch(urlNow, { method, headers: hdrs, redirect: 'manual' });
     if (r.status < 300 || r.status >= 400 || !r.headers.get('location')) return r;
-    if (!logRequest || method !== 'GET') return r;
+    if (r.body) r.body.cancel().catch(() => {});
+    if (!logRequest || method !== 'GET') throw new Error('Unexpected redirect from Bitbucket');
     const next = new URL(r.headers.get('location'), urlNow);
-    if (next.protocol !== 'https:' || /^(localhost|\d+\.\d+\.\d+\.\d+|\[.*\])$/i.test(next.hostname) || next.hostname.endsWith('.internal')) {
-      throw new Error('Refused redirect to ' + next.protocol + '//' + next.hostname);
-    }
+    await checkRedirect(next);
     if (next.origin !== new URL(urlNow).origin) { hdrs = { ...hdrs }; delete hdrs.authorization; }
     urlNow = next.href;
   }
@@ -309,10 +346,14 @@ function pipeBody(up, res, status, headers) {
   if (!up.body) return res.end();
   let bytes = 0;
   const body = Readable.fromWeb(up.body);
+  // Ends the transfer if Bitbucket sends nothing for UPSTREAM_TIMEOUT (slow but steady logs keep going).
+  let idle = setTimeout(() => { body.destroy(); res.destroy(); }, UPSTREAM_TIMEOUT);
   body.on('data', chunk => {
     bytes += chunk.length;
-    if (bytes > MAX_BODY) { body.destroy(); res.destroy(); }
+    if (bytes > MAX_BODY) { body.destroy(); res.destroy(); return; }
+    idle.refresh();
   });
+  body.on('close', () => clearTimeout(idle));
   body.on('error', () => res.destroy());
   res.on('close', () => body.destroy());
   body.pipe(res);
@@ -359,7 +400,7 @@ async function handleProxy(req, res, url) {
 
 // Per client IP: requests per minute and requests in flight. On Render the client IP is the last
 // entry of X-Forwarded-For (added by Render's proxy); elsewhere the socket address.
-const LIMITS = { api: { perMin: 600, inFlight: 8 }, auth: { perMin: 30, inFlight: 4 } };
+const LIMITS = { api: { perMin: 600, inFlight: 8 }, auth: { perMin: 30, inFlight: 4 }, config: { perMin: 300, inFlight: 8 } };
 const usage = new Map();                  // "kind ip" -> { n, t, inFlight }
 setInterval(() => { const now = Date.now(); for (const [k, v] of usage) if (now - v.t > 120e3 && !v.inFlight) usage.delete(k); }, 60e3).unref();
 
@@ -387,12 +428,12 @@ const server = http.createServer({ maxHeaderSize: 32 * 1024 }, async (req, res) 
   }
   try {
     if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
-    const kind = url.pathname.startsWith('/auth/') ? 'auth' : url.pathname.startsWith('/api/') ? 'api' : null;
+    const kind = url.pathname === '/auth/config' ? 'config' : url.pathname.startsWith('/auth/') ? 'auth' : url.pathname.startsWith('/api/') ? 'api' : null;
     if (kind) {
       const release = acquire(kind, req);
       if (!release) return send(res, 429, 'Too many requests, please slow down.', { 'content-type': 'text/plain', 'retry-after': '10', 'x-bbm-proxy': '1' });
       res.on('close', release);
-      if (kind === 'auth') return await handleAuth(req, res, url);
+      if (kind !== 'api') return await handleAuth(req, res, url);
       if (url.pathname.startsWith('/api/2.0/')) return await handleProxy(req, res, url);
       return send(res, 404, 'Not found');
     }
