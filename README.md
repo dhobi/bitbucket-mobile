@@ -11,12 +11,22 @@ Plain HTML/CSS/JS with no build step and no dependencies. It runs in two ways:
 | **Static only** | Any static host (GitHub Pages, `npx serve .`) | API token only |
 
 ## Features
-- **Repositories:** the repositories of all your workspaces (or of one workspace), most recently updated first, with a filter
-- **Repository view:** build state of the main branch (green/red), running pipelines, recent runs
-- **Pipeline view:** status, branch, commit, duration, steps, and a **Stop pipeline** button.
-  The view refreshes every 5 seconds while the pipeline runs.
-- **Step logs:** tap a step to open its log. The app loads the last 64 KB first, and you can load the full log.
-  Logs of running steps update live.
+- **Repositories:** the repositories of all your workspaces (or of one workspace), most recently updated first.
+  - Search and filter chips: All, Running, Failed, Pinned.
+  - Each row has a status dot and a mini history of the last 8 runs.
+  - Running repositories name the step that is executing.
+  - Swipe a row to the left (or right-click / long-press it) to pin it or open it in Bitbucket. Pinned repositories are stored in this browser.
+- **Repository view:**
+  - Status card for the main branch with the last commit and a duration chart of the recent runs.
+  - Running pipelines with step progress. Swipe one to the left to stop it.
+  - Recent runs grouped by day.
+- **Pipeline view:**
+  - Status with a live timer, and a step timeline.
+  - A dark log panel with step tabs (swipe sideways to switch steps).
+  - A **Stop pipeline** button at the bottom.
+  - The view refreshes every 5 seconds while the pipeline runs.
+- **Step logs:** the app loads the last 64 KB first, and you can load the full log. Logs of running steps update live. Long-press a line to copy it.
+- **Pull down to refresh** on every page; light and dark mode follow the system.
 
 ## Quick start
 

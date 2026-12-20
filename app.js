@@ -2,19 +2,21 @@
 
 const API = 'https://api.bitbucket.org/2.0';
 const STORE_KEY = 'bbm.auth';
+const PIN_KEY = 'bbm.pins';
 const POLL_MS = 5000;
 
 const $view = document.getElementById('view');
-const $title = document.getElementById('title');
-const $back = document.getElementById('back');
-const $refresh = document.getElementById('refresh');
-const $logout = document.getElementById('logout');
+const $ptr = document.getElementById('ptr');
+const $toast = document.getElementById('toast');
 
 let auth = loadAuth();
 let pollTimer = null;
 let renderSeq = 0;
 let repoCache = null;
 let repoFilter = '';
+let repoChip = 'all';             // all | running | failed | pinned
+let pins = new Set(loadPins());
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 /* ---------- auth ---------- */
 
@@ -34,6 +36,7 @@ function clearAuth() {
   sessionStorage.removeItem(STORE_KEY);
   auth = null;
   repoCache = null;
+  repoStates.clear();
 }
 
 function authHeader(a) {
@@ -42,6 +45,16 @@ function authHeader(a) {
   return a.email
     ? 'Basic ' + btoa(unescape(encodeURIComponent(a.email + ':' + a.token)))
     : 'Bearer ' + a.token;
+}
+
+function loadPins() {
+  try { return JSON.parse(localStorage.getItem(PIN_KEY)) || []; } catch { return []; }
+}
+
+function togglePin(full) {
+  if (pins.has(full)) pins.delete(full); else pins.add(full);
+  localStorage.setItem(PIN_KEY, JSON.stringify([...pins]));
+  toast(pins.has(full) ? `Pinned ${full.split('/')[1]}` : `Unpinned ${full.split('/')[1]}`);
 }
 
 /* ---------- api ---------- */
@@ -104,6 +117,17 @@ function ago(iso) {
   return Math.floor(s / 86400) + 'd ago';
 }
 
+function dayLabel(iso) {
+  const d = new Date(iso), today = new Date();
+  const day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(today) - day(d)) / 86400e3);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  return d.toLocaleDateString(undefined, diff < 7 ? { weekday: 'long' } : { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+const clock = iso => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+
 // Elapsed seconds of a pipeline or step: from its start/end timestamps (running: until now),
 // falling back to duration_in_seconds, which Bitbucket only sends for finished items.
 function elapsed(item, startKey = 'started_on') {
@@ -122,6 +146,20 @@ function dur(sec) {
   const m = Math.floor(sec / 60), s = sec % 60;
   return m ? `${m}m ${s}s` : `${s}s`;
 }
+
+// Duration that keeps counting on screen while the item runs (see the ticker below).
+function timer(item, startKey = 'started_on') {
+  const secs = elapsed(item, startKey);
+  if (secs == null) return '';
+  const st = status(item.state);
+  const live = st.running && st.cls !== 'paused' && !item.completed_on && item[startKey];
+  return live ? `<span data-since="${Date.parse(item[startKey])}">${dur(secs)}</span>` : esc(dur(secs));
+}
+
+setInterval(() => {
+  if (document.hidden) return;
+  document.querySelectorAll('[data-since]').forEach(el => { el.textContent = dur((Date.now() - +el.dataset.since) / 1000); });
+}, 1000);
 
 // Maps a pipeline/step state to { cls, label, running }.
 function status(state) {
@@ -160,6 +198,20 @@ function listStatus(state) {
 
 const ICON = { ok: '&#10003;', fail: '&#10007;', run: '&#8635;', queued: '&#8943;', warn: '!', paused: '&#10074;&#10074;', '': '&#8211;' };
 
+const svg = (body, size = 22, extra = '') =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${body}</svg>`;
+const PIN_PATH = '<path d="M12 17v5M8.5 3h7l-1 6.5 3.5 3.5h-12l3.5-3.5z"/>';
+const SVG = {
+  back: svg('<path d="M15 5l-7 7 7 7"/>', 26, 'stroke-width="2.4"'),
+  ext: svg('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
+  refresh: svg('<path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/>'),
+  search: svg('<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>', 18),
+  pin: svg(PIN_PATH),
+  pinFill: svg(PIN_PATH.replace('<path', '<path fill="currentColor"')),
+  pinSmall: svg(PIN_PATH.replace('<path', '<path fill="currentColor"'), 14),
+  stop: '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></svg>',
+};
+
 // A step is really executing only when it is IN_PROGRESS and has a start time. Steps waiting
 // for a (busy) runner have not started yet: READY, PENDING, or IN_PROGRESS without started_on.
 function isExecuting(step) {
@@ -180,30 +232,60 @@ function stepStatus(step) {
   return status(state);
 }
 
-// Refines a "running" pipeline with its steps: running (a step executes) or queued (waiting for a runner).
+// Refines a "running" pipeline with its steps: running (a step executes, step k of n) or
+// queued (waiting for a runner).
 function activity(p, steps) {
   const st = status(p.state);
   if (st.cls !== 'run' || !steps) return st;
-  const step = steps.find(isExecuting);
-  return step ? { ...st, step: step.name || 'Step' } : { cls: 'queued', label: 'Queued', running: true };
+  const i = steps.findIndex(isExecuting);
+  return i >= 0
+    ? { ...st, step: steps[i].name || 'Step', k: i + 1, n: steps.length }
+    : { cls: 'queued', label: 'Queued', running: true, n: steps.length };
 }
 
 const stepsOf = (ws, slug, uuid) => apiAll(`${repoPath(ws, slug)}/pipelines/${enc(uuid)}/steps/?pagelen=100`, 3);
 
-function targetLabel(p) {
+function refLabel(p) {
   const t = p.target || {};
-  const ref = t.ref_name || (t.source && `${t.source} → ${t.destination}`) || (t.selector && t.selector.pattern) || '';
-  const sha = t.commit && t.commit.hash ? t.commit.hash.slice(0, 7) : '';
-  return [ref, sha].filter(Boolean).join(' · ');
+  return t.ref_name || (t.source && `${t.source} → ${t.destination}`) || (t.selector && t.selector.pattern) || '';
 }
 
-function setChrome({ title, back, refresh = true }) {
-  $title.textContent = title;
-  $back.hidden = !back;
-  $back.onclick = back ? () => { location.hash = back; } : null;
-  $refresh.hidden = !refresh;
-  $logout.hidden = !auth || !!back;
+const shortHash = p => (p.target && p.target.commit && p.target.commit.hash ? p.target.commit.hash.slice(0, 7) : '');
+
+// Commit details (message, author) for the status card and the pipeline header; cached per hash.
+const commitCache = new Map();
+function commitInfo(ws, slug, hash) {
+  if (!hash) return Promise.resolve(null);
+  const key = `${ws}/${slug}@${hash}`;
+  if (!commitCache.has(key)) commitCache.set(key, api(`${repoPath(ws, slug)}/commit/${enc(hash)}`).catch(() => null));
+  return commitCache.get(key);
+}
+
+function authorName(c) {
+  const a = c && c.author;
+  if (!a) return '';
+  return (a.user && a.user.display_name) || String(a.raw || '').replace(/\s*<[^>]*>\s*$/, '');
+}
+
+const AV_COLORS = ['#0c66e4', '#6e5dc6', '#1f845a', '#b65c02', '#c9372c', '#206a83', '#943d73'];
+function avColor(name) {
+  let h = 0;
+  for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) | 0;
+  return AV_COLORS[Math.abs(h) % AV_COLORS.length];
+}
+function initials(name) {
+  const parts = String(name || '?').trim().split(/[\s._@-]+/).filter(Boolean);
+  return ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
+}
+const avatar = name => `<span class="avatar" style="background:${avColor(name)}" title="${esc(name)}" aria-hidden="true">${esc(initials(name))}</span>`;
+const accountName = () => (auth.user && (auth.user.display_name || auth.user.nickname)) || auth.email || auth.workspace || 'Bitbucket';
+
+function header({ title, sub = '', back, right = '', large = false }) {
   document.title = title + ' · Bitbucket Mobile';
+  return `<header class="top${large ? ' large' : ''}">
+    ${back ? `<a class="icon-btn back" href="${back}" aria-label="Back">${SVG.back}</a>` : ''}
+    <div class="titles"><h1 id="title">${esc(title)}</h1>${sub ? `<div class="sub" id="subtitle">${sub}</div>` : ''}</div>
+    ${right}</header>`;
 }
 
 function schedulePoll(fn) {
@@ -211,24 +293,40 @@ function schedulePoll(fn) {
   pollTimer = setTimeout(() => { if (!document.hidden) fn(); else schedulePoll(fn); }, POLL_MS);
 }
 
+let toastTimer = null;
+function toast(msg) {
+  $toast.textContent = msg;
+  $toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $toast.classList.remove('show'), 2200);
+}
+
 function showError(err) {
+  const parts = location.hash.replace(/^#\/?/, '').split('/');
+  const back = parts[0] === 'run' && parts.length === 4 ? `#/repo/${parts[1]}/${parts[2]}` : parts[0] === 'repo' ? '#/' : null;
+  const head = header({ title: back ? 'Error' : 'Bitbucket', back });
+  $view.classList.remove('has-bar');
   if (err.status === 401) {
-    $view.innerHTML = `<div class="card"><p class="error">${auth && auth.mode === 'oauth'
+    $view.innerHTML = head + `<div class="card"><p class="error">${auth && auth.mode === 'oauth'
       ? 'Your Bitbucket session has expired (401).' : 'Authentication failed (401). Check your token.'}</p>
       <button class="btn" id="relogin">Sign in again</button></div>`;
     document.getElementById('relogin').onclick = () => { clearAuth(); location.hash = ''; route(); };
     return;
   }
-  $view.innerHTML = `<div class="card"><p class="error">${esc(err.message)}</p></div>`;
+  $view.innerHTML = head + `<div class="card"><p class="error">${esc(err.message)}</p></div>`;
 }
+
+// Scroll position per page, so going back returns to the same place in a list.
+const scrollMem = new Map();
+let curHash = location.hash;
+const restoreScroll = () => window.scrollTo(0, scrollMem.get(location.hash) || 0);
 
 /* ---------- views ---------- */
 
 function viewLogin(errMsg) {
-  setChrome({ title: 'Bitbucket', refresh: false });
-  $view.innerHTML = `
+  $view.innerHTML = header({ title: 'Bitbucket Mobile', sub: 'Repositories and pipelines on the go', large: true }) + `
     ${serverConfig.oauth ? `<div class="card">
-      <a class="btn" href="/auth/login" style="text-align:center;text-decoration:none;margin-top:0">Sign in with Bitbucket</a>
+      <a class="btn" href="/auth/login" style="margin-top:0">Sign in with Bitbucket</a>
       <p class="hint">Shows the repositories of your Bitbucket account. The login is handled by this app's server; the token never reaches the browser.</p>
     </div>
     <p class="divider">or use a token</p>` : ''}
@@ -293,58 +391,153 @@ async function loadRepos(seq) {
       try { repos.push(...await apiAll(`/repositories/${enc(ws)}?pagelen=100&sort=-updated_on`, 10)); }
       catch { failed.push(ws); }
       done++;
-      if (seq === renderSeq && done < workspaces.length) {
-        $view.innerHTML = `<p class="empty">Loading repositories… (${done}/${workspaces.length} workspaces)</p>`;
-      }
+      const $l = document.getElementById('loading');
+      if (seq === renderSeq && $l && done < workspaces.length) $l.textContent = `Loading repositories… (${done}/${workspaces.length} workspaces)`;
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, workspaces.length) }, worker));
   return { repos: repos.sort(byUpdated), failed };
 }
 
+function reposHeader() {
+  const name = accountName();
+  return header({
+    title: auth.workspace || 'Repositories',
+    sub: '<span id="summary"></span>',
+    large: true,
+    right: `<button class="icon-btn" id="refresh" aria-label="Refresh">${SVG.refresh}</button>
+      <button class="avatar lg" id="account" style="background:${avColor(name)}" aria-label="Signed in as ${esc(name)}. Sign out">${esc(initials(name))}</button>`,
+  });
+}
+
 async function viewRepos(force) {
-  setChrome({ title: auth.workspace || (auth.user && auth.user.display_name) || 'Repositories' });
   const seq = renderSeq;
   if (!repoCache || force) {
-    $view.innerHTML = '<p class="empty">Loading repositories…</p>';
+    if (!repoCache) $view.innerHTML = reposHeader() + '<p class="empty" id="loading">Loading repositories…</p>';
     const result = await loadRepos(seq);
     if (seq !== renderSeq) return;
     repoCache = result.repos;
     repoCache.failed = result.failed;
   }
-  $view.innerHTML = `
+  $view.innerHTML = reposHeader() + `
     ${repoCache.failed && repoCache.failed.length ? `<div class="card"><p class="error">Could not load ${repoCache.failed.length} workspace(s): ${esc(repoCache.failed.join(', '))}</p></div>` : ''}
-    <input class="search" id="q" type="search" placeholder="Filter ${repoCache.length} repositories" value="${esc(repoFilter)}">
-    <ul class="list" id="repos"></ul>`;
-  const $list = document.getElementById('repos');
-  const draw = () => {
-    const q = repoFilter.toLowerCase();
-    const items = repoCache.filter(r => !q || r.full_name.toLowerCase().includes(q));
-    $list.innerHTML = items.length ? items.map(r => {
-      const [ws, slug] = r.full_name.split('/');
-      return `<li data-repo="${esc(r.full_name)}"><a href="#/repo/${enc(ws)}/${enc(slug)}">
-        ${repoDot(r.full_name)}
-        <div class="grow"><div class="name">${esc(r.name)}</div>
-        <div class="sub">${esc(ws)}${r.mainbranch ? ' · ' + esc(r.mainbranch.name) : ''} · updated ${esc(ago(r.updated_on))}</div></div>
-        <span class="chev">&#8250;</span></a></li>`;
-    }).join('') : '<li class="empty">No repositories</li>';
-    observeRepoStates($list);
-  };
-  document.getElementById('q').oninput = e => { repoFilter = e.target.value; draw(); };
-  draw();
+    <div class="search">${SVG.search}<input id="q" type="search" aria-label="Filter repositories" placeholder="Search ${repoCache.length} repositories" value="${esc(repoFilter)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div class="chips" role="group" aria-label="Show">${chipsHtml()}</div>
+    <div id="repos"></div>`;
+  document.getElementById('q').oninput = e => { repoFilter = e.target.value; drawRepoList(); };
+  if (repoChip === 'running' || repoChip === 'failed') checkTopRepos();
+  drawRepoList();
+  updateCounts();
+  restoreScroll();
   const tick = () => { refreshVisibleRepoStates(); schedulePoll(tick); };
   schedulePoll(tick);
 }
 
+function repoCounts() {
+  const c = { running: 0, queued: 0, failed: 0, checked: 0 };
+  for (const r of repoCache || []) {
+    const st = repoStates.get(r.full_name);
+    if (!st || (!st.cls && !st.none)) continue;
+    c.checked++;
+    if (st.cls === 'run') c.running++;
+    else if (st.cls === 'queued') c.queued++;
+    else if (st.cls === 'fail') c.failed++;
+  }
+  return c;
+}
+
+function chipsHtml() {
+  return [['all', 'All'], ['running', 'Running'], ['failed', 'Failed'], ['pinned', 'Pinned']]
+    .map(([k, l]) => `<button class="chip" data-chip="${k}" aria-pressed="${repoChip === k}">${l} <span class="n"></span></button>`).join('');
+}
+
+function updateCounts() {
+  if (!repoCache) return;
+  const c = repoCounts();
+  const n = { all: repoCache.length, running: c.running + c.queued, failed: c.failed, pinned: repoCache.filter(r => pins.has(r.full_name)).length };
+  document.querySelectorAll('.chip[data-chip]').forEach(b => { b.querySelector('.n').textContent = n[b.dataset.chip]; });
+  const $s = document.getElementById('summary');
+  if ($s) {
+    $s.textContent = [`${repoCache.length} repositories`, c.running && `${c.running} running`, c.queued && `${c.queued} queued`, c.failed && `${c.failed} failed`]
+      .filter(Boolean).join(' · ');
+  }
+}
+
+function drawRepoList() {
+  const $l = document.getElementById('repos');
+  if (!$l || !repoCache) return;
+  const q = repoFilter.toLowerCase();
+  const stOf = r => repoStates.get(r.full_name) || {};
+  let items = repoCache.filter(r => !q || r.full_name.toLowerCase().includes(q));
+  if (repoChip === 'running') items = items.filter(r => stOf(r).cls === 'run' || stOf(r).cls === 'queued');
+  else if (repoChip === 'failed') items = items.filter(r => stOf(r).cls === 'fail');
+  else if (repoChip === 'pinned') items = items.filter(r => pins.has(r.full_name));
+  const rows = list => `<ul class="rows">${list.map(repoRow).join('')}</ul>`;
+  let html = '';
+  if (repoChip === 'all' && !q) {
+    const pinned = items.filter(r => pins.has(r.full_name));
+    const rest = items.filter(r => !pins.has(r.full_name));
+    if (pinned.length) html += `<h2 class="section">Pinned</h2>${rows(pinned)}${rest.length ? '<h2 class="section">All repositories</h2>' : ''}`;
+    if (rest.length) html += rows(rest);
+  } else if (items.length) {
+    html += rows(items);
+  }
+  if (!items.length) {
+    html += `<p class="empty">${repoChip === 'running' ? 'Nothing running' : repoChip === 'failed' ? 'No failed builds'
+      : repoChip === 'pinned' && !q ? 'No pinned repositories yet. Swipe a repository to the left to pin it.' : 'No repositories'}</p>`;
+  }
+  if (repoChip === 'running' || repoChip === 'failed') {
+    const c = repoCounts();
+    if (c.checked < repoCache.length) html += `<p class="footnote">Checked ${c.checked} of ${repoCache.length} repositories (the ${Math.min(TOP_REPOS, repoCache.length)} most recently updated, and the ones you scrolled to).</p>`;
+  }
+  $l.innerHTML = html;
+  observeRepoStates($l);
+}
+
+function repoRow(r) {
+  const full = r.full_name;
+  const [ws, slug] = full.split('/');
+  const pinned = pins.has(full);
+  return `<li class="swipe" data-repo="${esc(full)}">
+    <a class="row" draggable="false" href="#/repo/${enc(ws)}/${enc(slug)}">
+      ${repoDot(full)}
+      <div class="grow"><div class="name"><span>${esc(r.name)}</span>${pinned ? `<i class="pinmark" title="Pinned">${SVG.pinSmall}</i>` : ''}</div>
+      ${repoSub(r)}</div>
+      ${repoBars(full)}
+    </a>
+    <div class="actions">
+      <button class="act pin" data-pin="${esc(full)}">${pinned ? SVG.pinFill : SVG.pin}${pinned ? 'Unpin' : 'Pin'}</button>
+      <a class="act open" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}" target="_blank" rel="noopener">${SVG.ext}Open</a>
+    </div></li>`;
+}
+
+function repoSub(r) {
+  const st = repoStates.get(r.full_name) || {};
+  const [ws] = r.full_name.split('/');
+  if (st.cls === 'run') return `<div class="sub run">Running${st.step ? ' · ' + esc(st.step) : ''}${st.k ? ` · ${st.k} of ${st.n}` : ''}</div>`;
+  if (st.cls === 'queued') return '<div class="sub run">Queued · waiting for a runner</div>';
+  if (st.cls === 'fail') return `<div class="sub fail">#${esc(st.build)} ${esc(st.label.toLowerCase())} · ${esc(ago(st.when))}</div>`;
+  return `<div class="sub">${esc(ws)}${r.mainbranch ? ' · ' + esc(r.mainbranch.name) : ''} · updated ${esc(ago(r.updated_on))}</div>`;
+}
+
+function repoBars(full) {
+  const st = repoStates.get(full);
+  const hist = (st && st.hist) || [];
+  return `<span class="bars" aria-hidden="true">${hist.map(h => `<i class="${h.cls}" style="height:${h.px}px"></i>`).join('')}</span>`;
+}
+
 /* ---------- pipeline state per repository (repo list) ---------- */
 
-// Latest pipeline run of each repository, loaded only for rows on screen, at most 4 requests at a time.
-const repoStates = new Map();   // full_name -> { cls, label, none, at, loading }
+// Latest pipeline runs of each repository (status dot, mini history), loaded only for rows on
+// screen, at most 4 requests at a time. The Running/Failed filters also check the most recently
+// updated repositories.
+const repoStates = new Map();   // full_name -> { cls, label, step, k, n, build, when, hist, none, at, loading }
 const visibleRepos = new Set();
+const wantedRepos = new Set();
 const stateQueue = [];
 let stateWorkers = 0;
 let repoObserver = null;
-const STATE_TTL = 60e3, STATE_TTL_RUNNING = 10e3;
+const STATE_TTL = 60e3, STATE_TTL_RUNNING = 10e3, TOP_REPOS = 100;
 
 function repoDot(full) {
   const st = repoStates.get(full);
@@ -354,10 +547,36 @@ function repoDot(full) {
   return `<span class="dot ${st.cls}" title="${esc(label)}" role="img" aria-label="Last pipeline: ${esc(label)}"></span>`;
 }
 
-function updateRepoDot(full) {
+function histOf(runs) {
+  const list = runs.slice(0, 8).reverse();
+  const secs = list.map(p => elapsed(p, 'created_on') || 0);
+  const max = Math.max(1, ...secs);
+  return list.map((p, i) => ({ cls: listStatus(p.state).cls, px: Math.round(6 + 16 * secs[i] / max) }));
+}
+
+function repoStateOf(runs, steps) {
+  const p = runs[0];
+  if (!p) return { none: true };
+  let st = listStatus(p.state);
+  if (st.cls === 'run') st = activity(p, steps);
+  return { ...st, none: false, build: p.build_number, when: p.completed_on || p.created_on, hist: histOf(runs) };
+}
+
+function onRepoState(full) {
+  updateCounts();
+  if (repoChip === 'running' || repoChip === 'failed') { scheduleListRedraw(); return; }
   const li = [...document.querySelectorAll('li[data-repo]')].find(el => el.dataset.repo === full);
-  const dot = li && li.querySelector('.dot');
-  if (dot) dot.outerHTML = repoDot(full);
+  const r = repoCache && repoCache.find(x => x.full_name === full);
+  if (!li || !r) return;
+  li.querySelector('.dot').outerHTML = repoDot(full);
+  li.querySelector('.sub').outerHTML = repoSub(r);
+  li.querySelector('.bars').outerHTML = repoBars(full);
+}
+
+let redrawTimer = null;
+function scheduleListRedraw() {
+  clearTimeout(redrawTimer);
+  redrawTimer = setTimeout(() => { if (swipeBusy()) scheduleListRedraw(); else drawRepoList(); }, 300);
 }
 
 function isStale(full) {
@@ -380,22 +599,23 @@ async function runStateWorker() {
   try {
     while (stateQueue.length) {
       const full = stateQueue.shift();
-      if (!visibleRepos.has(full) && !(repoStates.get(full) || {}).cls) {   // scrolled away before loading: skip
+      const prev = repoStates.get(full) || {};
+      if (!visibleRepos.has(full) && !wantedRepos.has(full) && !prev.cls && !prev.none) {   // scrolled away before loading
         repoStates.delete(full);
         continue;
       }
       const [ws, slug] = full.split('/');
       let st;
       try {
-        const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=1`);
-        const p = page && page.values && page.values[0];
-        st = p ? { ...listStatus(p.state), none: false } : { none: true };
-        if (st.cls === 'run') st = { ...st, ...activity(p, await stepsOf(ws, slug, p.uuid).catch(() => null)) };
+        const page = await api(`${repoPath(ws, slug)}/pipelines/?sort=-created_on&pagelen=8`);
+        const runs = (page && page.values) || [];
+        const steps = runs[0] && listStatus(runs[0].state).cls === 'run' ? await stepsOf(ws, slug, runs[0].uuid).catch(() => null) : null;
+        st = repoStateOf(runs, steps);
       } catch {
         st = { none: true };                                     // pipelines disabled or no access
       }
       repoStates.set(full, { ...st, at: Date.now(), loading: false });
-      updateRepoDot(full);
+      onRepoState(full);
     }
   } finally {
     stateWorkers--;
@@ -405,8 +625,14 @@ async function runStateWorker() {
 function observeRepoStates($list) {
   if (repoObserver) repoObserver.disconnect();
   visibleRepos.clear();
+  const keep = stateQueue.filter(f => wantedRepos.has(f));
+  for (const f of stateQueue) {
+    if (wantedRepos.has(f)) continue;
+    const v = repoStates.get(f);
+    if (v && (v.cls || v.none)) v.loading = false; else repoStates.delete(f);
+  }
   stateQueue.length = 0;
-  for (const [k, v] of repoStates) if (v.loading) repoStates.delete(k);   // dropped from the queue
+  stateQueue.push(...keep);
   repoObserver = new IntersectionObserver(entries => {
     for (const e of entries) {
       const full = e.target.dataset.repo;
@@ -417,156 +643,281 @@ function observeRepoStates($list) {
   $list.querySelectorAll('li[data-repo]').forEach(li => repoObserver.observe(li));
 }
 
-function refreshVisibleRepoStates() {
-  for (const full of visibleRepos) queueRepoState(full);
+function checkTopRepos() {
+  for (const r of repoCache.slice(0, TOP_REPOS)) { wantedRepos.add(r.full_name); queueRepoState(r.full_name); }
 }
 
+function refreshVisibleRepoStates() {
+  for (const full of visibleRepos) queueRepoState(full);
+  for (const full of wantedRepos) queueRepoState(full);
+}
+
+/* ---------- repository page ---------- */
+
 async function viewRepo(ws, slug) {
-  setChrome({ title: slug, back: '#/' });
   const seq = renderSeq;
-  if (!$view.dataset.key || $view.dataset.key !== `repo:${ws}/${slug}`) {
-    $view.innerHTML = '<p class="empty">Loading…</p>';
-  }
+  const key = `repo:${ws}/${slug}`;
+  const full = `${ws}/${slug}`;
+  const bbUrl = `https://bitbucket.org/${enc(ws)}/${enc(slug)}`;
+  const head = () => header({
+    title: slug, sub: esc(ws), back: '#/',
+    right: `<button class="icon-btn" id="pin" aria-pressed="${pins.has(full)}" aria-label="Pin repository">${pins.has(full) ? SVG.pinFill : SVG.pin}</button>
+      <a class="icon-btn" href="${bbUrl}/pipelines" target="_blank" rel="noopener" aria-label="Open in Bitbucket">${SVG.ext}</a>`,
+  });
+  const first = $view.dataset.key !== key;
+  if (first) $view.innerHTML = head() + '<p class="empty">Loading…</p>';
   const base = repoPath(ws, slug);
   const [repo, page] = await Promise.all([
     api(base),
     api(`${base}/pipelines/?sort=-created_on&pagelen=30`).catch(err => ({ error: err })),
   ]);
   if (seq !== renderSeq) return;
-  $view.dataset.key = `repo:${ws}/${slug}`;
-
-  const main = repo.mainbranch && repo.mainbranch.name;
-  let html = '';
 
   if (page.error) {
-    html += `<div class="card"><p class="error">Could not load pipelines: ${esc(page.error.message)}</p>
+    $view.dataset.key = key;
+    $view.innerHTML = head() + `<div class="card"><p class="error">Could not load pipelines: ${esc(page.error.message)}</p>
       <p class="hint">Pipelines may be disabled for this repository, or the token lacks the pipeline read scope.</p></div>`;
-    $view.innerHTML = html;
     return;
   }
 
+  const main = (repo.mainbranch && repo.mainbranch.name) || 'main';
   const runs = page.values || [];
   runs.forEach(p => buildNumbers.set(p.uuid, p.build_number));
   // On the repo page, paused pipelines (waiting for a manual step) count as finished, not active.
   const isActive = p => { const st = status(p.state); return st.running && st.cls !== 'paused'; };
   const running = runs.filter(isActive);
-  // Which of the running pipelines really execute a step, and which wait for a runner?
-  const acts = new Map();
-  await Promise.all(running.slice(0, 10).filter(p => status(p.state).cls === 'run').map(async p => {
-    acts.set(p.uuid, activity(p, await stepsOf(ws, slug, p.uuid).catch(() => null)));
+  // Steps of the running pipelines: which really execute a step, and which wait for a runner?
+  const acts = new Map(), stepMap = new Map();
+  await Promise.all(running.slice(0, 10).map(async p => {
+    const steps = await stepsOf(ws, slug, p.uuid).catch(() => null);
+    stepMap.set(p.uuid, steps);
+    acts.set(p.uuid, activity(p, steps));
   }));
-  if (seq !== renderSeq) return;
   const lastMain = runs.find(p => p.target && p.target.ref_name === main && !isActive(p))
     || runs.find(p => p.target && p.target.ref_name === main);
+  const commit = lastMain ? await commitInfo(ws, slug, lastMain.target.commit && lastMain.target.commit.hash) : null;
+  if (seq !== renderSeq) return;
+  repoStates.set(full, { ...repoStateOf(runs, runs[0] && stepMap.get(runs[0].uuid)), at: Date.now(), loading: false });
+  // Do not re-render under the finger: an open Stop action would close.
+  if (!first && swipeBusy()) { schedulePoll(() => guarded(() => viewRepo(ws, slug))); return; }
+  $view.dataset.key = key;
 
-  // Build state of the main branch
+  let html = head();
   if (lastMain) {
     const st = listStatus(lastMain.state);
-    html += `<a class="card hero" style="color:inherit;text-decoration:none" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
-      <div class="big ${st.cls}">${ICON[st.cls]}</div>
-      <div class="grow"><div class="name">${esc(main)}: ${esc(st.label)}</div>
-      <div class="sub">#${lastMain.build_number} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${elapsed(lastMain, 'created_on') != null ? ' · ' + dur(elapsed(lastMain, 'created_on')) : ''}</div></div>
-      <span class="chev">&#8250;</span></a>`;
+    const phrase = st.cls === 'ok' ? `${main} is green` : st.cls === 'fail' ? `${main} is red` : `${main}: ${st.label.toLowerCase()}`;
+    const secs = elapsed(lastMain, 'created_on');
+    const who = authorName(commit) || (lastMain.creator && lastMain.creator.display_name) || '';
+    const msg = commit && commit.message ? commit.message.split('\n')[0] : '';
+    html += `<a class="card" href="#/run/${enc(ws)}/${enc(slug)}/${enc(lastMain.uuid)}">
+      <div class="hero"><div class="big ${st.cls}" aria-hidden="true">${ICON[st.cls]}</div>
+      <div class="grow"><div class="title">${esc(phrase)}</div>
+      <div class="sub">${esc(st.label)} · #${lastMain.build_number} · ${esc(ago(lastMain.completed_on || lastMain.created_on))}${secs != null ? ' · ' + dur(secs) : ''}</div></div></div>
+      ${msg || who ? `<div class="commit">${who ? avatar(who) : ''}<div class="grow"><div class="msg">${esc(msg || 'Commit ' + shortHash(lastMain))}</div>
+        <div class="by">${[who, shortHash(lastMain)].filter(Boolean).map(esc).join(' · ')}</div></div></div>` : ''}
+      ${trendHtml(runs.filter(p => !isActive(p)))}
+    </a>`;
   } else {
-    html += `<div class="card hero"><div class="big">${ICON['']}</div>
-      <div class="grow"><div class="name">${esc(main || 'main')}: no recent build</div>
-      <div class="sub">No pipeline found in the last ${runs.length} runs</div></div></div>`;
+    html += `<div class="card"><div class="hero"><div class="big" aria-hidden="true">${ICON['']}</div>
+      <div class="grow"><div class="title">${esc(main)}: no recent build</div>
+      <div class="sub">No pipeline found in the last ${runs.length} runs</div></div></div></div>`;
   }
 
-  html += `<h2>Running (${running.length})</h2>`;
-  html += running.length ? runList(ws, slug, running, acts) : '<div class="card empty">No running pipelines</div>';
-  repoStates.set(`${ws}/${slug}`, { ...(runs[0] ? acts.get(runs[0].uuid) || listStatus(runs[0].state) : { none: true }), at: Date.now(), loading: false });
+  html += `<h2 class="section">Running (${running.length})</h2>`;
+  html += running.length
+    ? `<ul class="rows">${running.map(p => runCard(ws, slug, p, acts.get(p.uuid) || status(p.state), stepMap.get(p.uuid))).join('')}</ul>`
+    : '<div class="card empty">No running pipelines</div>';
 
-  const done = runs.filter(p => !isActive(p)).slice(0, 15);
-  html += `<h2>Recent runs</h2>`;
-  html += done.length ? runList(ws, slug, done) : '<div class="card empty">No pipelines yet</div>';
-  html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines" target="_blank" rel="noopener">Open in Bitbucket</a>`;
+  const done = runs.filter(p => !isActive(p)).slice(0, 20);
+  html += '<h2 class="visually-hidden">Recent runs</h2>';
+  if (!done.length) html += '<h2 class="section">Recent runs</h2><div class="card empty">No pipelines yet</div>';
+  const groups = [];
+  for (const p of done) {
+    const label = dayLabel(p.created_on);
+    if (!groups.length || groups[groups.length - 1][0] !== label) groups.push([label, []]);
+    groups[groups.length - 1][1].push(p);
+  }
+  html += groups.map(([label, list]) => `<h2 class="section">${esc(label)}</h2><div class="group">${list.map(p => recentRow(ws, slug, p)).join('')}</div>`).join('');
 
   $view.innerHTML = html;
+  document.getElementById('pin').onclick = () => {
+    togglePin(full);
+    const b = document.getElementById('pin');
+    b.setAttribute('aria-pressed', pins.has(full));
+    b.innerHTML = pins.has(full) ? SVG.pinFill : SVG.pin;
+  };
+  if (first) restoreScroll();
   if (running.length) schedulePoll(() => guarded(() => viewRepo(ws, slug)));
 }
 
-function runList(ws, slug, runs, acts = new Map()) {
-  return '<ul class="list">' + runs.map(p => {
-    buildNumbers.set(p.uuid, p.build_number);
-    const st = acts.get(p.uuid) || listStatus(p.state);
-    const who = p.creator && p.creator.display_name ? ' · ' + p.creator.display_name : '';
-    return `<li><a href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
-      <span class="dot ${st.cls}"></span>
-      <div class="grow"><div class="name">#${p.build_number} ${esc(targetLabel(p))}</div>
-      <div class="sub">${esc(st.label)}${st.step ? ': ' + esc(st.step) : ''} · ${esc(ago(p.created_on))}${esc(who)}</div></div>
-      <span class="chev">&#8250;</span></a></li>`;
-  }).join('') + '</ul>';
+function trendHtml(finished) {
+  const list = finished.filter(p => elapsed(p, 'created_on') != null).slice(0, 12).reverse();
+  if (list.length < 2) return '';
+  const secs = list.map(p => elapsed(p, 'created_on'));
+  const max = Math.max(1, ...secs);
+  const avg = secs.reduce((a, b) => a + b, 0) / secs.length;
+  return `<div class="trend"><div class="legend"><span>Duration · last ${list.length} runs</span><span>avg ${dur(avg)}</span></div>
+    <div class="tbars" role="img" aria-label="Durations of the last ${list.length} runs, average ${dur(avg)}">${list.map((p, i) =>
+      `<i class="${listStatus(p.state).cls}" style="height:${Math.max(10, Math.round(100 * secs[i] / max))}%" title="#${p.build_number} · ${dur(secs[i])}"></i>`).join('')}</div></div>`;
 }
+
+function runCard(ws, slug, p, st, steps) {
+  const who = p.creator && p.creator.display_name;
+  const what = st.cls === 'run' ? `Running${st.step ? ' · ' + esc(st.step) : ''}${st.k ? ` · step ${st.k} of ${st.n}` : ''}`
+    : st.cls === 'queued' ? 'Queued · waiting for a runner' : esc(st.label);
+  const segs = steps && steps.length
+    ? `<div class="segs" aria-hidden="true">${steps.map(s => `<i class="seg ${stepStatus(s).cls}"></i>`).join('')}</div>` : '';
+  return `<li class="swipe" data-run="${esc(p.uuid)}">
+    <a class="row runcard" draggable="false" href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
+      <div class="line"><span class="dot ${st.cls}"></span>
+        <div class="grow"><div class="name"><span>#${p.build_number} ${esc(refLabel(p))}</span></div><div class="sub run">${what}</div></div>
+        <span class="meta">${timer(p, 'created_on')}</span></div>
+      ${segs}
+      ${who ? `<div class="line">${avatar(who)}<span class="sub">${esc([who, shortHash(p)].filter(Boolean).join(' · '))}</span></div>` : ''}
+    </a>
+    <div class="actions"><button class="act stop" data-stop="${esc(p.uuid)}" data-build="${p.build_number}">${SVG.stop}Stop</button></div></li>`;
+}
+
+function recentRow(ws, slug, p) {
+  const st = listStatus(p.state);
+  const who = p.creator && p.creator.display_name;
+  const secs = elapsed(p, 'created_on');
+  return `<a class="row" href="#/run/${enc(ws)}/${enc(slug)}/${enc(p.uuid)}">
+    <span class="dot ${st.cls}" title="${esc(st.label)}"></span>
+    <div class="grow"><div class="name"><span>#${p.build_number} ${esc(refLabel(p))}</span></div>
+    <div class="sub">${esc([st.label, clock(p.created_on), who].filter(Boolean).join(' · '))}</div></div>
+    <span class="meta">${secs != null ? dur(secs) : ''}</span></a>`;
+}
+
+async function stopRun(ws, slug, uuid, build) {
+  if (!confirm(`Stop pipeline #${build}?`)) return null;
+  if (navigator.vibrate) navigator.vibrate(30);
+  try {
+    await api(`${repoPath(ws, slug)}/pipelines/${enc(uuid)}/stopPipeline`, { method: 'POST' });
+    toast(`Stop requested for #${build}`);
+    return true;
+  } catch (err) {
+    alert('Stop failed: ' + err.message + (err.status === 403 ? '\nThe token needs the pipeline write scope.' : ''));
+    return false;
+  }
+}
+
+/* ---------- pipeline page ---------- */
 
 // Build numbers of runs seen on the repo page, so the pipeline page has its title right away.
 const buildNumbers = new Map();   // pipeline uuid -> build number
 const runTitle = (uuid, slug) => buildNumbers.has(uuid) ? `#${buildNumbers.get(uuid)} · ${slug}` : slug;
 
+let selStep = null;               // step whose log is shown
+let userSel = false;              // chosen by the user (else it follows the executing step)
+
+function defaultStep(steps) {
+  const s = steps.find(isExecuting) || steps.find(x => stepStatus(x).cls === 'fail')
+    || [...steps].reverse().find(x => x.started_on) || steps[0];
+  return s ? s.uuid : null;
+}
+
 async function viewRun(ws, slug, uuid) {
   const seq = renderSeq;
   const key = `run:${uuid}`;
+  const first = $view.dataset.key !== key;
   // Only set the title when the page is opened, not on its own refreshes (avoids a title jump).
-  if ($view.dataset.key !== key) setChrome({ title: runTitle(uuid, slug), back: `#/repo/${enc(ws)}/${enc(slug)}` });
-  if ($view.dataset.key !== key) $view.innerHTML = '<p class="empty">Loading…</p>';
+  if (first) $view.innerHTML = header({ title: runTitle(uuid, slug), back: `#/repo/${enc(ws)}/${enc(slug)}` }) + '<p class="empty">Loading…</p>';
   const base = `${repoPath(ws, slug)}/pipelines/${enc(uuid)}`;
   const [p, steps] = await Promise.all([api(base), apiAll(`${base}/steps/?pagelen=100`, 5).catch(() => [])]);
   if (seq !== renderSeq) return;
   buildNumbers.set(uuid, p.build_number);
-  if (!curRun || curRun.uuid !== uuid) { openSteps.clear(); logCache.clear(); }
-  curRun = { ws, slug, uuid, steps, paused: status(p.state).cls === 'paused' };
-  await Promise.all(steps.filter(s => openSteps.has(s.uuid)).map(s => loadLog(s, false)));
+  if (!curRun || curRun.uuid !== uuid) { logCache.clear(); selStep = null; userSel = false; }
+  curRun = { ws, slug, uuid, steps, p, paused: status(p.state).cls === 'paused', commit: curRun && curRun.uuid === uuid ? curRun.commit : null };
+  if (!userSel || !steps.some(s => s.uuid === selStep)) selStep = defaultStep(steps);
+  const sel = steps.find(s => s.uuid === selStep);
+  const [, commit] = await Promise.all([sel ? loadLog(sel, false) : null, commitInfo(ws, slug, p.target && p.target.commit && p.target.commit.hash)]);
   if (seq !== renderSeq) return;
+  curRun.commit = commit;
   $view.dataset.key = key;
+  drawRun();
+  if (first) { restoreScroll(); scrollTabIntoView(); }
+  if (status(p.state).running) schedulePoll(() => guarded(() => viewRun(ws, slug, uuid)));
+}
 
+function drawRun() {
+  const { ws, slug, uuid, steps, p, commit } = curRun;
   const st = activity(p, steps);
-  setChrome({ title: `#${p.build_number} · ${slug}`, back: `#/repo/${enc(ws)}/${enc(slug)}` });
   const t = p.target || {};
-  let html = `<div class="card">
-    <div class="hero"><div class="big ${st.cls}">${ICON[st.cls]}</div>
-    <div class="grow"><div class="name">Pipeline #${p.build_number}</div>
-    <div class="sub"><span class="badge ${st.cls}">${esc(st.label)}</span></div></div></div>
-    <dl class="kv">
-      <dt>Target</dt><dd>${esc(targetLabel(p)) || '–'}</dd>
-      ${t.selector && t.selector.type ? `<dt>Trigger</dt><dd>${esc(t.selector.type)}${t.selector.pattern ? ': ' + esc(t.selector.pattern) : ''}</dd>` : ''}
-      <dt>Started</dt><dd>${p.created_on ? esc(new Date(p.created_on).toLocaleString()) + ' (' + esc(ago(p.created_on)) + ')' : '–'}</dd>
-      <dt>Duration</dt><dd>${esc(dur(elapsed(p, 'created_on'))) || '–'}${st.running && st.cls !== 'paused' ? ' (so far)' : ''}</dd>
-      ${p.creator ? `<dt>By</dt><dd>${esc(p.creator.display_name)}</dd>` : ''}
-    </dl>
-    ${st.running && st.cls !== 'paused' ? '<button class="btn stop" id="stop">Stop pipeline</button>' : ''}
-  </div>`;
+  const who = authorName(commit) || (p.creator && p.creator.display_name) || '';
+  const bb = `https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${p.build_number}`;
+  const live = st.running && st.cls !== 'paused';
+  const secs = elapsed(p, 'created_on');
+  let html = header({
+    title: `#${p.build_number} · ${slug}`,
+    sub: esc([refLabel(p), shortHash(p), who].filter(Boolean).join(' · ')),
+    back: `#/repo/${enc(ws)}/${enc(slug)}`,
+    right: `<a class="icon-btn" href="${bb}" target="_blank" rel="noopener" aria-label="Open in Bitbucket">${SVG.ext}</a>`,
+  });
 
-  html += `<h2>Steps (${steps.length})</h2>`;
-  html += steps.length ? '<ul class="list">' + steps.map(stepItem).join('') + '</ul>' : '<div class="card empty">No steps</div>';
-  html += `<a class="ext" href="https://bitbucket.org/${enc(ws)}/${enc(slug)}/pipelines/results/${p.build_number}" target="_blank" rel="noopener">Open in Bitbucket</a>`;
+  let line;
+  if (st.cls === 'run' || st.cls === 'warn') line = `${timer(p, 'created_on')} so far${st.k ? ` · step ${st.k} of ${st.n}` : ''}`;
+  else if (st.cls === 'queued') line = `${timer(p, 'created_on')} · waiting for a runner`;
+  else if (st.cls === 'paused') line = `waiting for a manual step${secs != null ? ' · ' + dur(secs) : ''}`;
+  else line = `${secs != null ? 'took ' + dur(secs) + ' · ' : ''}${esc(ago(p.completed_on || p.created_on))}`;
+  const pulse = st.cls === 'run' || st.cls === 'queued';
+  html += `<div class="status-line"><span class="badge ${st.cls}">${pulse ? '<i class="pdot"></i>' : ''}${esc(st.label)}</span><span>${line}</span></div>`;
+  const trig = t.selector && t.selector.type ? t.selector.type + (t.selector.pattern ? ': ' + t.selector.pattern : '') : '';
+  html += `<p class="hint details">${p.created_on ? 'Started ' + esc(new Date(p.created_on).toLocaleString()) : ''}${trig ? ' · ' + esc(trig) : ''}${p.creator ? ' · by ' + esc(p.creator.display_name) : ''}</p>`;
+
+  html += steps.length
+    ? `<h2 class="section">Steps (${steps.length})</h2><div class="card timeline">${steps.map((s, i) => stepRow(s, i, steps)).join('')}</div>`
+    : '<div class="card empty">No steps</div>';
+  html += logPanel(steps);
+  if (live) {
+    html += `<div class="bottombar"><div class="inner">
+      <button class="btn stop" id="stop">${SVG.stop} Stop pipeline</button>
+      <a class="icon-btn" href="${bb}" target="_blank" rel="noopener" aria-label="Open in Bitbucket">${SVG.ext}</a></div></div>`;
+  }
+
   const scroll = captureLogScroll();
-    $view.innerHTML = html;
+  $view.innerHTML = html;
+  $view.classList.toggle('has-bar', live);
   restoreLogScroll(scroll);
 
   const $stop = document.getElementById('stop');
   if ($stop) {
     $stop.onclick = async () => {
-      if (!confirm(`Stop pipeline #${p.build_number}?`)) return;
-      $stop.disabled = true; $stop.textContent = 'Stopping…';
-      try {
-        await api(`${base}/stopPipeline`, { method: 'POST' });
+      $stop.disabled = true;
+      const ok = await stopRun(ws, slug, uuid, p.build_number);
+      if (ok) {
         $stop.textContent = 'Stop requested';
         setTimeout(() => guarded(() => viewRun(ws, slug, uuid)), 1500);
-      } catch (err) {
-        $stop.disabled = false; $stop.textContent = 'Stop pipeline';
-        alert('Stop failed: ' + err.message + (err.status === 403 ? '\nThe token needs the pipeline write scope.' : ''));
-      }
+      } else $stop.disabled = false;
     };
   }
-  if (st.running) schedulePoll(() => guarded(() => viewRun(ws, slug, uuid)));
+}
+
+function stepRow(s, i, steps) {
+  const ss = stepStatus(s);
+  const done = x => (x && stepStatus(x).cls === 'ok' ? 'done' : '');
+  return `<button class="step" data-step="${esc(s.uuid)}" aria-pressed="${s.uuid === selStep}" aria-label="${esc(s.name || 'Step')}: ${esc(ss.label)}. Show log">
+    <span class="rail"><i class="${i ? done(steps[i - 1]) : 'none'}"></i><span class="tl-dot ${ss.cls || 'idle'}"></span><i class="${i < steps.length - 1 ? done(s) : 'none'}"></i></span>
+    <span class="body"><span><span class="sname">${esc(s.name || 'Step')}</span><span class="slabel ${ss.cls}">${esc(ss.label)}</span></span>
+    <span class="sdur">${timer(s)}</span></span></button>`;
+}
+
+function logPanel(steps) {
+  if (!steps.length) return '';
+  const sel = steps.find(s => s.uuid === selStep);
+  return `<section class="logpanel" aria-label="Step log">
+    <div class="tabs" role="tablist">${steps.map(s =>
+      `<button class="tab" role="tab" data-tab="${esc(s.uuid)}" aria-selected="${s.uuid === selStep}" tabindex="${s.uuid === selStep ? 0 : -1}"><i class="tdot ${stepStatus(s).cls}"></i>${esc(s.name || 'Step')}</button>`).join('')}</div>
+    <div role="tabpanel">${sel ? logBody(sel.uuid) : '<p class="logmsg">Select a step to see its log.</p>'}</div>
+    <p class="loghint">Swipe sideways to switch steps · long-press a line to copy it</p>
+  </section>`;
 }
 
 /* ---------- step logs ---------- */
 
 const LOG_TAIL = 64 * 1024;       // bytes fetched by default (end of the log)
-const openSteps = new Set();      // step uuids with an expanded log
 const logCache = new Map();       // step uuid -> { text, truncated, full, final, none, error }
-let curRun = null;                // { ws, slug, uuid, steps } of the pipeline on screen
+let curRun = null;                // { ws, slug, uuid, steps, p, commit, paused } of the pipeline on screen
 
 function cleanLog(t) {
   return t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -622,60 +973,73 @@ async function loadLog(step, full) {
 
 function logBody(uuid) {
   const lc = logCache.get(uuid);
-  if (!lc) return '<p class="hint logmsg">Loading log…</p>';
-  if (lc.error) return `<p class="error logmsg">${esc(lc.error)}</p>`;
-  if (lc.none) return '<p class="hint logmsg">No log available yet.</p>';
-  if (!lc.text) return '<p class="hint logmsg">Log is empty.</p>';
+  if (!lc) return '<p class="logmsg">Loading log…</p>';
+  if (lc.error) return `<p class="logmsg error">${esc(lc.error)}</p>`;
+  if (lc.none) return '<p class="logmsg">No log available yet.</p>';
+  if (!lc.text) return '<p class="logmsg">Log is empty.</p>';
+  const lines = lc.text.replace(/\n$/, '').split('\n');
   return (lc.truncated && !lc.full ? `<button class="more" data-full="${esc(uuid)}">Showing the end of the log. Load full log</button>` : '')
-    + `<pre class="log">${esc(lc.text)}</pre>`;
+    + `<div class="log" data-log="${esc(uuid)}" tabindex="0">${lines.map(l => `<div class="ln${/^\+ /.test(l) ? ' cmd' : ''}">${esc(l) || ' '}</div>`).join('')}</div>`;
 }
 
-function stepItem(s) {
-  const ss = stepStatus(s);
-  const open = openSteps.has(s.uuid);
-  return `<li data-step="${esc(s.uuid)}"><a class="step" role="button" tabindex="0" aria-expanded="${open}">
-    <span class="dot ${ss.cls}"></span>
-    <div class="grow"><div class="name">${esc(s.name || 'Step')}</div>
-    <div class="sub">${esc(ss.label)}${elapsed(s) != null ? ' · ' + dur(elapsed(s)) : ''}</div></div>
-    <span class="chev">${open ? '&#9662;' : '&#8250;'}</span></a>
-    ${open ? `<div class="logbox">${logBody(s.uuid)}</div>` : ''}</li>`;
-}
-
-// Keep each open log's scroll position across re-renders; follow the end if the user was there.
+// Keep the log's scroll position across re-renders; follow the end if the user was there.
 function captureLogScroll() {
   const out = {};
-  document.querySelectorAll('li[data-step] pre.log').forEach(pre => {
-    out[pre.closest('li').dataset.step] = { top: pre.scrollTop, bottom: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8 };
-  });
+  const log = document.querySelector('.log[data-log]');
+  if (log) out[log.dataset.log] = { top: log.scrollTop, bottom: log.scrollTop + log.clientHeight >= log.scrollHeight - 8 };
+  const tabs = document.querySelector('.tabs');
+  if (tabs) out.tabs = tabs.scrollLeft;
   return out;
 }
 
 function restoreLogScroll(saved) {
-  document.querySelectorAll('li[data-step] pre.log').forEach(pre => {
-    const st = saved[pre.closest('li').dataset.step];
-    pre.scrollTop = !st || st.bottom ? pre.scrollHeight : st.top;
-  });
+  const tabs = document.querySelector('.tabs');
+  if (tabs && saved.tabs != null) tabs.scrollLeft = saved.tabs;
+  const log = document.querySelector('.log[data-log]');
+  if (!log) return;
+  const st = saved[log.dataset.log];
+  log.scrollTop = !st || st.bottom ? log.scrollHeight : st.top;
 }
 
-function rerenderStep(uuid) {
-  const li = [...document.querySelectorAll('li[data-step]')].find(el => el.dataset.step === uuid);
-  const step = curRun && curRun.steps.find(s => s.uuid === uuid);
-  if (!li || !step) return;
-  const scroll = captureLogScroll();
-  li.outerHTML = stepItem(step);
-  restoreLogScroll(scroll);
+function scrollTabIntoView() {
+  const tabs = document.querySelector('.tabs');
+  const tab = tabs && tabs.querySelector('.tab[aria-selected="true"]');
+  if (!tab) return;
+  if (tab.offsetLeft < tabs.scrollLeft || tab.offsetLeft + tab.offsetWidth > tabs.scrollLeft + tabs.clientWidth) {
+    tabs.scrollLeft = tab.offsetLeft - 12;
+  }
 }
 
-async function toggleStep(uuid) {
+async function selectStep(uuid, focusTab = false) {
   const step = curRun && curRun.steps.find(s => s.uuid === uuid);
   if (!step) return;
-  if (openSteps.has(uuid)) { openSteps.delete(uuid); rerenderStep(uuid); return; }
-  openSteps.add(uuid);
-  rerenderStep(uuid);
+  selStep = uuid;
+  userSel = true;
+  drawRun();
+  scrollTabIntoView();
+  if (focusTab) { const t = document.querySelector('.tab[aria-selected="true"]'); if (t) t.focus(); }
   const run = curRun;
   await loadLog(step, false);
-  if (curRun === run) rerenderStep(uuid);
+  if (curRun === run && selStep === uuid) { drawRun(); scrollTabIntoView(); if (focusTab) { const t = document.querySelector('.tab[aria-selected="true"]'); if (t) t.focus(); } }
 }
+
+function switchStep(dir, focusTab) {
+  if (!curRun || !curRun.steps.length) return;
+  const i = curRun.steps.findIndex(s => s.uuid === selStep);
+  const n = Math.max(0, Math.min(curRun.steps.length - 1, i + dir));
+  if (n !== i) selStep && selectStep(curRun.steps[n].uuid, focusTab);
+}
+
+function copyLine(ln) {
+  const done = ok => toast(ok ? 'Line copied' : 'Copying is not available here');
+  ln.classList.add('copied');
+  setTimeout(() => ln.classList.remove('copied'), 700);
+  if (navigator.vibrate) navigator.vibrate(10);
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ln.textContent).then(() => done(true), () => done(false));
+  else done(false);
+}
+
+/* ---------- interactions ---------- */
 
 $view.addEventListener('click', async e => {
   const more = e.target.closest('button.more');
@@ -684,16 +1048,185 @@ $view.addEventListener('click', async e => {
     if (!step) return;
     more.disabled = true; more.textContent = 'Loading full log…';
     await loadLog(step, true);
-    rerenderStep(step.uuid);
+    if (curRun && selStep === step.uuid) drawRun();
     return;
   }
-  const head = e.target.closest('a.step');
-  if (head) toggleStep(head.closest('li').dataset.step);
+  const stepBtn = e.target.closest('.step[data-step]');
+  if (stepBtn) {
+    selectStep(stepBtn.dataset.step).then(() => {
+      const panel = document.querySelector('.logpanel');
+      const r = panel && panel.getBoundingClientRect();
+      if (r && r.top > innerHeight - 120) panel.scrollIntoView({ behavior: reduceMotion.matches ? 'auto' : 'smooth', block: 'start' });
+    });
+    return;
+  }
+  const tab = e.target.closest('.tab[data-tab]');
+  if (tab) { selectStep(tab.dataset.tab); return; }
+  const chip = e.target.closest('.chip[data-chip]');
+  if (chip) {
+    repoChip = chip.dataset.chip;
+    if (repoChip === 'running' || repoChip === 'failed') checkTopRepos(); else wantedRepos.clear();
+    document.querySelectorAll('.chip[data-chip]').forEach(b => b.setAttribute('aria-pressed', b === chip));
+    drawRepoList();
+    return;
+  }
+  const pin = e.target.closest('[data-pin]');
+  if (pin) { togglePin(pin.dataset.pin); drawRepoList(); updateCounts(); return; }
+  const stop = e.target.closest('[data-stop]');
+  if (stop) {
+    const [, ws, slug] = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+    stop.disabled = true;
+    const ok = await stopRun(ws, slug, stop.dataset.stop, stop.dataset.build);
+    closeSwipes();
+    if (ok) setTimeout(() => guarded(() => viewRepo(ws, slug)), 1500); else stop.disabled = false;
+    return;
+  }
+  if (e.target.closest('#refresh')) { refresh(); return; }
+  if (e.target.closest('#account')) {
+    if (confirm(auth && auth.mode === 'oauth' ? `Signed in as ${accountName()}.\nSign out of Bitbucket?` : 'Sign out and forget the token?')) {
+      clearAuth(); location.hash = ''; route();
+    }
+  }
 });
+
 $view.addEventListener('keydown', e => {
-  const head = e.target.closest && e.target.closest('a.step');
-  if (head && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleStep(head.closest('li').dataset.step); }
+  const tab = e.target.closest && e.target.closest('.tab[data-tab]');
+  if (tab && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { e.preventDefault(); switchStep(e.key === 'ArrowRight' ? 1 : -1, true); return; }
+  const row = e.target.closest && e.target.closest('.swipe > .row');
+  if (row && e.key === 'ArrowLeft') { e.preventDefault(); openSwipe(row.parentElement); }
+  else if (row && (e.key === 'ArrowRight' || e.key === 'Escape')) closeSwipes();
 });
+
+// Swipe a row to the left to reveal its actions (pin / open, or stop a run). A right click or a
+// long press (context menu) and the left arrow key do the same.
+const swipe = { li: null };
+const swipeBusy = () => !!document.querySelector('.swipe.open, .swipe.dragging');
+const actionsWidth = li => li.querySelector('.actions').offsetWidth;
+
+function openSwipe(li) {
+  closeSwipes(li);
+  li.classList.add('open');
+  li.querySelector('.row').style.transform = `translateX(${-actionsWidth(li)}px)`;
+}
+
+function closeSwipes(except) {
+  document.querySelectorAll('.swipe.open').forEach(li => {
+    if (li === except) return;
+    li.classList.remove('open');
+    li.querySelector('.row').style.transform = '';
+  });
+}
+
+$view.addEventListener('pointerdown', e => {
+  const row = e.target.closest('.swipe > .row');
+  if (row && (e.pointerType !== 'mouse' || e.button === 0) && !(e.pointerType === 'touch' && e.clientX < 24)) {
+    const li = row.parentElement;
+    Object.assign(swipe, { li, row, x0: e.clientX, y0: e.clientY, base: li.classList.contains('open') ? -actionsWidth(li) : 0, active: false, id: e.pointerId, dx: 0 });
+  }
+  const log = e.target.closest('.log');
+  if (log && e.pointerType !== 'mouse') {
+    const ln = e.target.closest('.ln');
+    logGesture = { x: e.clientX, y: e.clientY, t: Date.now(), copied: false, timer: ln ? setTimeout(() => { logGesture && (logGesture.copied = true); copyLine(ln); }, 550) : null };
+  }
+});
+
+$view.addEventListener('pointermove', e => {
+  if (logGesture && logGesture.timer && Math.hypot(e.clientX - logGesture.x, e.clientY - logGesture.y) > 10) { clearTimeout(logGesture.timer); logGesture.timer = null; }
+  if (!swipe.li || e.pointerId !== swipe.id) return;
+  const dx = e.clientX - swipe.x0, dy = e.clientY - swipe.y0;
+  if (!swipe.active) {
+    if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      swipe.active = true;
+      swipe.li.classList.add('dragging');
+      swipe.row.style.transition = 'none';
+      try { swipe.row.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      closeSwipes(swipe.li);
+    } else if (Math.abs(dy) > 10) { swipe.li = null; return; } else return;
+  }
+  const w = actionsWidth(swipe.li);
+  let x = swipe.base + dx;
+  if (x > 0) x = 0;
+  if (x < -w) x = -w - (-w - x) * 0.25;        // rubber band past the actions
+  swipe.dx = dx;
+  swipe.row.style.transform = `translateX(${x}px)`;
+});
+
+function endSwipe(e) {
+  if (logGesture) {
+    clearTimeout(logGesture.timer);
+    const dx = e.clientX - logGesture.x, dy = e.clientY - logGesture.y;
+    if (e.type === 'pointerup' && !logGesture.copied && Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy) && Date.now() - logGesture.t < 800) {
+      switchStep(dx < 0 ? 1 : -1);
+    }
+    logGesture = null;
+  }
+  if (!swipe.li || e.pointerId !== swipe.id) return;
+  const { li, row, active, base, dx } = swipe;
+  swipe.li = null;
+  if (!active) return;
+  row.style.transition = '';
+  li.classList.remove('dragging');
+  li.dataset.swiped = Date.now();
+  if (base + dx < -actionsWidth(li) / 2) openSwipe(li);
+  else { li.classList.remove('open'); row.style.transform = ''; }
+}
+let logGesture = null;
+$view.addEventListener('pointerup', endSwipe);
+$view.addEventListener('pointercancel', endSwipe);
+
+// A tap on a swiped row closes it instead of opening the page; so does a tap elsewhere.
+document.addEventListener('click', e => {
+  const li = e.target.closest('.swipe');
+  if (li && e.target.closest('.actions')) return;
+  if (li && Date.now() - (+li.dataset.swiped || 0) < 400) { e.preventDefault(); e.stopPropagation(); return; }
+  if (swipeBusy()) { e.preventDefault(); e.stopPropagation(); closeSwipes(); }
+}, true);
+
+$view.addEventListener('contextmenu', e => {
+  const row = e.target.closest('.swipe > .row');
+  if (!row) return;
+  e.preventDefault();
+  if (row.parentElement.classList.contains('open')) closeSwipes(); else openSwipe(row.parentElement);
+});
+
+// Pull down at the top of a page to refresh it.
+let pull = null;
+const PULL_GO = 70;
+document.addEventListener('touchstart', e => {
+  pull = auth && window.scrollY <= 0 && e.touches.length === 1 && !e.target.closest('.log, .tabs, .chips, .bottombar, input')
+    ? { x0: e.touches[0].clientX, y0: e.touches[0].clientY, d: 0, on: false } : null;
+}, { passive: true });
+document.addEventListener('touchmove', e => {
+  if (!pull) return;
+  const dy = e.touches[0].clientY - pull.y0, dx = e.touches[0].clientX - pull.x0;
+  if (!pull.on && (dy < 0 || Math.abs(dx) > dy || window.scrollY > 0 || swipe.active)) { if (dy < -4 || Math.abs(dx) > 10) pull = null; return; }
+  pull.on = true;
+  pull.d = Math.min(dy * 0.5, 100);
+  $ptr.classList.add('pulling');
+  $ptr.style.transform = `translateY(${pull.d - 60}px) rotate(${pull.d * 4}deg)`;
+  $ptr.style.opacity = Math.min(1, pull.d / PULL_GO);
+}, { passive: true });
+document.addEventListener('touchend', () => {
+  if (!pull) return;
+  const go = pull.on && pull.d >= PULL_GO;
+  pull = null;
+  $ptr.classList.remove('pulling');
+  if (go) refresh(); else resetPtr();
+});
+
+function resetPtr() {
+  $ptr.classList.remove('loading', 'pulling');
+  $ptr.style.transform = '';
+  $ptr.style.opacity = '';
+}
+
+function refresh() {
+  $ptr.classList.add('loading');
+  $ptr.style.transform = 'translateY(16px)';
+  $ptr.style.opacity = 1;
+  for (const v of repoStates.values()) if (!v.loading) v.at = 0;
+  return Promise.resolve(route(true)).finally(() => setTimeout(resetPtr, 250));
+}
 
 /* ---------- routing ---------- */
 
@@ -704,18 +1237,23 @@ async function guarded(fn) {
 function route(force = false) {
   renderSeq++;
   clearTimeout(pollTimer);
-  if (!auth) return viewLogin();
+  closeSwipes();
+  if (!auth) { $view.classList.remove('has-bar'); viewLogin(); return Promise.resolve(); }
   const parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+  if (parts[0] !== 'run') $view.classList.remove('has-bar');
   if (parts[0] === 'repo' && parts.length === 3) return guarded(() => viewRepo(parts[1], parts[2]));
   if (parts[0] === 'run' && parts.length === 4) return guarded(() => viewRun(parts[1], parts[2], parts[3]));
   return guarded(() => viewRepos(force));
 }
 
-window.addEventListener('hashchange', () => { $view.dataset.key = ''; route(); });
-$refresh.onclick = () => route(true);
-$logout.onclick = () => {
-  if (confirm(auth && auth.mode === 'oauth' ? 'Sign out of Bitbucket?' : 'Sign out and forget the token?')) { clearAuth(); location.hash = ''; route(); }
-};
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+window.addEventListener('hashchange', () => {
+  scrollMem.set(curHash, window.scrollY);
+  curHash = location.hash;
+  $view.dataset.key = '';
+  $view.classList.remove('has-bar');
+  route();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden && auth && location.hash.length > 2) route(); });
 
 // Startup: ask the server (if there is one) whether Bitbucket login is available and whether
